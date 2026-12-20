@@ -1,0 +1,219 @@
+# Installing and operating flanager
+
+This guide is written for both human operators and AI agents deploying,
+upgrading, or verifying flanager across a fleet. Follow only the sections that
+match each machine's role.
+
+## 1. Choose roles per machine
+
+| Machine role | Binary | Service | Config path |
+|---|---|---|---|
+| Desktop viewer only | `flanager` | None | `%APPDATA%\flanager\flanager.toml` (Win) / `~/.config/flanager/flanager.toml` (Linux) |
+| Windows desktop + local Ryzen sensors | `flanager` | `flanager-sensors` | Same as above (no `agent.toml`) |
+| Linux monitored host | `flanager-agent` | `flanager-agent.service` | `/etc/flanager/agent.toml` |
+| Windows monitored host | `flanager-agent.exe` | `flanager-agent` | `C:\ProgramData\flanager\agent.toml` |
+| WSL2 or VM guest | `flanager-agent` | systemd or foreground | `/etc/flanager/agent.toml` |
+| Multi-user desktop (agent + viewer) | `flanager` + `flanager-agent` | One system agent | Shared `/etc/flanager/agent.toml` + per-user `flanager.toml` and client cert |
+
+**Mutual exclusion on Windows:** Do not install `flanager-sensors` on a machine
+that already runs `flanager-agent`. Only one Ryzen reader may poll a host.
+
+## 2. Create certificates (PKI)
+
+Run these commands once on a trusted machine. Keep `ca.key` on that machine
+only; never copy `ca.key` to monitored hosts or shared folders.
+
+```sh
+# 1. Create the fleet CA (20-year lifetime)
+flanager keygen init --out pki
+
+# 2. Issue one server-only certificate per monitored host (10-year lifetime)
+flanager keygen node --ca pki --name build-server --out pki/build-server
+
+# 3. Issue one client certificate per desktop viewer (one per user on multi-user hosts)
+flanager keygen node --ca pki --name my-desktop --out pki/my-desktop --client
+```
+
+Rules:
+- `<name>` must be a lowercase DNS label (`a-z`, `0-9`, `-`, `.`) and must
+  match `agent.toml` `host_id`, `flanager.toml` `id`, and the certificate SAN.
+- Every client certificate signed by the CA can inspect every agent that trusts
+  that CA, including process command lines, and can terminate processes where
+  `allow_actions = true`.
+- Delete temporary staged copies of private keys after deploying them.
+- For rotation, prefer a fresh `--out` directory. With `--force`, keygen keeps
+  `*.crt.previous` until the key is replaced; run only one keygen at a time.
+  There is no per-certificate revocation—a compromised key requires a new CA
+  and fresh leaves across the fleet.
+
+## 3. Install a Linux agent
+
+**Warnings:**
+- `agent install` rejects config or certificate files writable or owned by any
+  user other than `root`.
+- If the binary sits in a user-writable directory, `agent install` copies it to
+  `/usr/local/lib/flanager`.
+- `agent install` does not modify `firewalld` or `ufw`. Open TCP 9420 manually
+  and restrict it to trusted viewer IPs when possible.
+
+```sh
+sudo install -m 755 flanager-agent /usr/local/bin/flanager-agent
+sudo install -d -m 755 /etc/flanager
+sudo install -m 644 pki/<host-id>/node.crt pki/ca.crt /etc/flanager/
+sudo install -m 600 pki/<host-id>/node.key /etc/flanager/
+sudo install -m 644 examples/agent.toml /etc/flanager/agent.toml
+# Edit /etc/flanager/agent.toml: set host_id = "<host-id>"
+sudo flanager-agent agent install --dry-run
+sudo flanager-agent agent install
+```
+
+Optional settings in `/etc/flanager/agent.toml` (re-run `agent install` after
+changing them):
+- `docker_endpoint = "/var/run/docker.sock"` — opt-in Docker metrics. Adds the
+  root-equivalent `docker` group to the systemd unit. Set `""` and reinstall to
+  disable and remove the group grant.
+- `full_process_visibility = true` — grants `CAP_DAC_READ_SEARCH` (allows
+  reading any file) so other users' per-process disk I/O and GPU usage appear.
+- `allow_actions = true` — grants `CAP_KILL` for remote process termination.
+
+The installer creates a `flanager` system user, restricts `node.key` to
+`root:flanager`, caps the service at 256 MiB RAM / 64 tasks / 50% CPU, and
+waits for systemd readiness. Check startup failures with
+`journalctl -u flanager-agent`.
+
+Uninstall with `sudo flanager-agent agent uninstall`. If systemd cannot confirm
+the service is inactive, the uninstaller keeps the unit and binary; inspect
+`systemctl status flanager-agent` before retrying.
+
+## 4. Install a Windows agent
+
+**Warnings:**
+- Do not run `agent install` from `Downloads`, `%TEMP%`, or any user-writable
+  folder. The installer inspects explicit and inherited ACLs and rejects files
+  or directories owned by or writable by non-administrators (owners must be
+  `SYSTEM`, `Administrators`, or `TrustedInstaller`).
+- If running an automated PowerShell script remotely, invoke PowerShell with
+  `-ExecutionPolicy Bypass`.
+
+From an elevated PowerShell prompt:
+
+```powershell
+New-Item -ItemType Directory -Force "C:\Program Files\flanager" | Out-Null
+New-Item -ItemType Directory -Force "C:\ProgramData\flanager" | Out-Null
+Copy-Item flanager-agent.exe "C:\Program Files\flanager\flanager-agent.exe"
+Copy-Item pki\<host-id>\node.crt, pki\<host-id>\node.key, pki\ca.crt "C:\ProgramData\flanager\"
+Copy-Item examples\agent.toml "C:\ProgramData\flanager\agent.toml"
+# Edit C:\ProgramData\flanager\agent.toml: set host_id = "<host-id>"
+& "C:\Program Files\flanager\flanager-agent.exe" agent install --dry-run
+& "C:\Program Files\flanager\flanager-agent.exe" agent install
+```
+
+This registers the `flanager-agent` LocalSystem service (512 MiB / 50% CPU job
+limit), restricts `node.key` and `C:\ProgramData\flanager`, adds the `flanager
+agent` inbound firewall rule for the configured port, and logs to
+`C:\ProgramData\flanager\agent.log` (5 MiB + `.1`).
+
+Uninstall from an elevated prompt with
+`& "C:\Program Files\flanager\flanager-agent.exe" agent uninstall`. If deletion
+is pending, close Services management tools (`services.msc`) and check Windows
+Defender Firewall for any remaining `flanager agent` rule.
+
+## 5. Install the desktop viewer
+
+Place the `flanager` binary in a stable directory (not a versioned Downloads
+folder) and create a Start Menu or desktop launcher pointing to it.
+
+1. Create the config directory and `certs/` subdirectory:
+   - Windows: `%APPDATA%\flanager\certs\`
+   - Linux: `~/.config/flanager/certs/`
+2. Copy `ca.crt`, `client.crt`, and `client.key` into `certs/`.
+3. Copy `examples/flanager.toml` to the config directory and configure
+   `[[hosts]]` (LAN address first, Tailscale address second).
+   - If you maintain a `fleet.json` inventory, run:
+     `flanager import-fleet --input fleet.json --output <path-to-flanager.toml>`
+     Re-running it updates `[[hosts]]` while preserving `[ui]`, `[tls]`,
+     comments, manual hosts, and `linked_guests`.
+4. Launch `flanager`. Saving `flanager.toml` reloads hosts and TLS credentials
+   while the app is running.
+
+Special cases:
+- **Multi-user desktops**: repeat steps 1–3 with a separate `--client`
+  certificate for each user account.
+- **WSL2 or VM guests**: run `flanager-agent agent --config agent.toml` (or
+  systemd if enabled). Tag the guest entry `tags = ["wsl"]`, `["vm"]`, or
+  `["docker"]` and list its ID in `linked_guests = [...]` on the parent host. A
+  tagged guest whose first endpoint is loopback (`127.0.0.1` or `localhost`)
+  automatically links under the local machine.
+- **Graphics backend / laptops**: set `WGPU_BACKEND=dx12`, `vulkan`, or `gl` to
+  override the default graphics API. Set `max_fps = 30` in `[ui]` on laptops.
+
+## 6. Optional CPU sensors
+
+### Windows x64 Ryzen (PawnIO)
+
+1. Install the signed standard edition of
+   [PawnIO 2.2.0](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0)
+   into an administrator-protected directory.
+2. Extract `AMDFamily17.bin` (and `RyzenSMU.bin` for Vermeer extended
+   telemetry) from
+   [PawnIO.Modules 0.2.12](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12)
+   into the PawnIO installation directory alongside `PawnIOLib.dll`. Flanager
+   verifies pinned SHA-256 digests before loading them.
+3. Restart `flanager-agent` or `flanager` so it detects PawnIO at startup.
+4. **Desktop-only workstations (no `flanager-agent`)**: stage `flanager.exe` in
+   an administrator-protected folder (such as `C:\Program Files\flanager\`) and
+   run elevated `flanager.exe sensors install`. Start the desktop unelevated;
+   **Local service** in **Hardware > CPU** confirms the source. Remove with
+   elevated `flanager.exe sensors uninstall`.
+
+### Linux restricted RAPL powercap counters
+
+Only needed when `/sys/class/powercap` energy files are root-only. Requires
+`/usr/local/bin/flanager-agent` (or `flanager`) owned by root.
+
+```sh
+sudo groupadd --system -f flanager-sensors
+sudo usermod -aG flanager-sensors <viewer-or-agent-user>
+sudo install -m 644 examples/flanager-sensors.socket examples/flanager-sensors.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now flanager-sensors.socket
+```
+
+Restart the agent or sign in again to pick up the group membership.
+
+## 7. Upgrade and rollback
+
+1. Back up the existing binary before replacing it.
+2. Preserve existing `agent.toml`, `flanager.toml`, certificates,
+   `allow_actions`, `docker_endpoint`, and firewall rules.
+3. On Windows hosts using `flanager-sensors`, run `flanager.exe sensors
+   uninstall` before replacing the binary and running `sensors install`.
+4. Upgrade one host at a time and run `flanager probe` from a viewer after each
+   restart before moving to the next host.
+
+## 8. Verify
+
+```sh
+# 1. Confirm binary version
+flanager-agent --version
+
+# 2. Confirm service state
+systemctl is-active flanager-agent          # Linux
+sc.exe query flanager-agent                 # Windows
+
+# 3. End-to-end mTLS probe from a viewer host
+flanager probe --host <host-id> --detail --count 2
+flanager probe --host <host-id> --inspect-pid <pid>
+
+# 4. Windows Ryzen sensor check (if PawnIO is installed)
+flanager ryzen
+```
+
+Troubleshooting notes:
+- If LAN probes succeed and Tailscale probes time out, check your tailnet ACL
+  policy for TCP 9420.
+- Windows GUI smoke tests fail inside non-interactive SSH sessions; verify the
+  desktop window inside a signed-in desktop session.
+
+Exit codes: `0` success, `1` runtime or network error, `2` invalid arguments or
+configuration, `3` certificate or TLS failure.

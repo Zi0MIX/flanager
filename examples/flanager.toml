@@ -1,0 +1,37 @@
+# flanager desktop configuration.
+# Default location: %APPDATA%\flanager\flanager.toml (Windows) or
+# $XDG_CONFIG_HOME/flanager/flanager.toml (Linux, usually ~/.config). Relative
+# paths resolve against this file's directory. The UI reloads this file when
+# it changes.
+
+[ui]
+refresh_detail_ms = 1000       # detail stream interval for the selected host, 250..5000
+history_window_secs = 1800     # length of the summary graphs, 60..86400
+theme = "dark"                 # "dark" | "light"
+show_local_host = true         # show this machine, sampled in-process, without an agent
+local_display_name = "Workstation"
+max_fps = 60                   # redraw cap while you use the window, 10..240
+
+[tls]
+ca_cert = "certs/ca.crt"
+client_cert = "certs/client.crt"
+client_key = "certs/client.key"
+
+# One entry per agent. `id` must match the agent's host_id and certificate
+# name. Endpoints are tried in order: put the LAN address first and the
+# Tailscale address second. ":9420" is added when no port is given.
+[[hosts]]
+id = "build-server"
+display = "Build-Server"
+tags = ["executor", "linux"]
+endpoints = ["192.0.2.15:9420", "100.64.0.15:9420"]
+
+[[hosts]]
+id = "win-server"
+display = "Win-Server"
+tags = ["executor", "windows"]
+endpoints = ["192.0.2.92:9420", "100.64.0.92:9420"]
+# Group existing guest agents below this machine. Tag the corresponding
+# guest entries "wsl", "vm" or "docker". A tagged guest with a loopback
+# first endpoint defaults to the local UI machine if not linked explicitly.
+# linked_guests = ["win-server-wsl", "build-vm"]

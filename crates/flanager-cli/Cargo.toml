@@ -1,0 +1,32 @@
+[package]
+name = "flanager-cli"
+description = "flanager: native multi-machine task manager (desktop UI + agent)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "flanager"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:flanager-ui"]
+
+[dependencies]
+flanager-proto = { workspace = true, features = ["keygen"] }
+flanager-collect.workspace = true
+flanager-agent.workspace = true
+flanager-ui = { workspace = true, optional = true }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

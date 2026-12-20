@@ -1,0 +1,28 @@
+# flanager agent configuration.
+# Default location: C:\ProgramData\flanager\agent.toml (Windows) or
+# /etc/flanager/agent.toml (Linux). Relative paths resolve against this file's
+# directory.
+
+[agent]
+# Must match the DNS SAN of server_cert (`flanager keygen node --name ...`).
+host_id = "build-server"
+listen = "0.0.0.0:9420"
+# Seconds of 1 Hz summary history kept in memory and sent to new viewers
+# (60..86400).
+ring_buffer_secs = 1800
+# Allow connected viewers to terminate processes. Off by default.
+allow_actions = false
+# Linux service install only: also grant CAP_DAC_READ_SEARCH so per-process
+# disk I/O and GPU usage of other users' processes are visible. Off by default
+# because that capability lets the agent read any file.
+full_process_visibility = false
+# Docker Engine socket. Defaults to /var/run/docker.sock or
+# \\.\pipe\docker_engine (used only when present); "" disables container metrics.
+# On Linux, explicitly setting this socket adds the root-equivalent docker
+# group to the systemd unit on install. Reinstall after changing the setting.
+# docker_endpoint = "/var/run/docker.sock"
+
+[tls]
+ca_cert = "ca.crt"
+server_cert = "node.crt"
+server_key = "node.key"

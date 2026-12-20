@@ -1,0 +1,38 @@
+[package]
+name = "flanager-agent"
+description = "flanager background agent: collector loop, ring buffer, mTLS sessions, service wrappers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+flanager-proto.workspace = true
+flanager-collect.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_EventLog",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+sysinfo.workspace = true
+flanager-proto = { workspace = true, features = ["keygen"] }
+zstd.workspace = true

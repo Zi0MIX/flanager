@@ -1,0 +1,647 @@
+//! systemd unit installation.
+
+use std::path::{Path, PathBuf};
+
+use super::{InstallOptions, SERVICE_NAME, ServiceError, run_cmd};
+use crate::AgentConfig;
+
+const UNIT_DIR: &str = "/etc/systemd/system";
+const SERVICE_USER: &str = "flanager";
+/// Where `install` copies the binary when its location is not root-only.
+const INSTALL_DIR: &str = "/usr/local/lib/flanager";
+
+// systemd waits for this datagram before declaring a Type=notify unit
+// started. A configuration, key or bind error exits before this point.
+pub(crate) fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(socket)?,
+    };
+    let sender = UnixDatagram::unbound()?;
+    sender.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+    sender.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
+fn unit_path() -> PathBuf {
+    Path::new(UNIT_DIR).join(format!("{SERVICE_NAME}.service"))
+}
+
+/// Render the unit file.
+///
+/// The agent runs as the unprivileged `flanager` user with `CAP_SYS_PTRACE`
+/// (executable paths of other users' processes). `/proc/<pid>/io` and
+/// `/proc/<pid>/fd*` are mode 0400, so the DAC check rejects them before
+/// ptrace rules apply; reading them also needs `CAP_DAC_READ_SEARCH`, which
+/// is granted only with `full_process_visibility = true` because it allows
+/// reading any file. `CAP_KILL` is granted only with `allow_actions = true`.
+pub fn render_unit(
+    exe: &Path,
+    config: &Path,
+    docker_group: bool,
+    allow_actions: bool,
+    full_visibility: bool,
+) -> String {
+    let mut caps = vec!["CAP_SYS_PTRACE"];
+    if full_visibility {
+        caps.push("CAP_DAC_READ_SEARCH");
+    }
+    if allow_actions {
+        caps.push("CAP_KILL");
+    }
+    let caps = caps.join(" ");
+    let groups = if docker_group {
+        "SupplementaryGroups=docker\n"
+    } else {
+        ""
+    };
+    format!(
+        "\
+# Installed by `flanager agent install`. Remove with `flanager agent uninstall`.
+[Unit]
+Description=flanager monitoring agent
+Documentation=https://github.com/Zi0MIX/flanager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45
+User={SERVICE_USER}
+Group={SERVICE_USER}
+{groups}ExecStart={exe} agent --config {config}
+Restart=on-failure
+RestartSec=5
+# Exit codes 2 (bad configuration) and 3 (unusable certificates) need a
+# person to fix something; restarting would only repeat the error.
+RestartPreventExitStatus=2 3
+AmbientCapabilities={caps}
+CapabilityBoundingSet={caps}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Bound the agent so that a bug in it can never starve the host: a leak ends
+# in a restart, a busy loop gets half a core, and under memory pressure the
+# kernel picks the agent before real workloads.
+MemoryMax=256M
+TasksMax=64
+CPUQuota=50%
+Nice=10
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=multi-user.target
+",
+        exe = quote(exe),
+        config = quote(config),
+    )
+}
+
+/// systemd ExecStart quoting: `%` and `$` are escaped (specifiers and
+/// variable expansion), and the word is double-quoted when needed.
+fn quote(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('%', "%%").replace('$', "$$");
+    if s.chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'' || c == ';')
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s
+    }
+}
+
+/// Why users other than root could change `path` or swap it out through one
+/// of its directories, or `None` when only root can.
+pub fn writable_by_others(path: &Path) -> Option<String> {
+    if private_tmp(path) {
+        return Some(format!(
+            "{} is in a temporary directory, which the service does not see (PrivateTmp)",
+            path.display()
+        ));
+    }
+    use std::os::unix::fs::MetadataExt;
+    const STICKY: u32 = 0o1000;
+    let mut current = Some(path);
+    while let Some(p) = current {
+        let md = match std::fs::metadata(p) {
+            Ok(m) => m,
+            Err(e) => return Some(format!("cannot inspect {}: {e}", p.display())),
+        };
+        let mode = md.mode();
+        // A sticky world-writable directory (/tmp) lets others add entries
+        // but not replace root's; the entry itself is checked next.
+        let sticky_dir = md.is_dir() && mode & STICKY != 0;
+        if md.uid() != 0 {
+            return Some(format!(
+                "{} is owned by uid {}, not root",
+                p.display(),
+                md.uid()
+            ));
+        }
+        if mode & 0o002 != 0 && !sticky_dir {
+            return Some(format!("{} is world-writable", p.display()));
+        }
+        if mode & 0o020 != 0 && md.gid() != 0 && !sticky_dir {
+            return Some(format!("{} is writable by group {}", p.display(), md.gid()));
+        }
+        current = p.parent().filter(|q| !q.as_os_str().is_empty());
+    }
+    None
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+// Only an explicitly configured daemon socket warrants root-equivalent access.
+fn needs_docker_group(endpoint: &flanager_collect::DockerEndpoint) -> bool {
+    matches!(endpoint, flanager_collect::DockerEndpoint::Custom(s)
+        if matches!(s.trim().strip_prefix("unix://").unwrap_or(s.trim()), "/var/run/docker.sock" | "/run/docker.sock"))
+}
+
+fn group_exists(name: &str) -> bool {
+    std::fs::read_to_string("/etc/group")
+        .map(|g| g.lines().any(|l| l.split(':').next() == Some(name)))
+        .unwrap_or(false)
+}
+
+fn user_exists(name: &str) -> bool {
+    user_uid(name).is_some()
+}
+
+fn user_uid(name: &str) -> Option<u32> {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            (f.next() == Some(name)).then(|| f.nth(1)?.parse().ok())?
+        })
+}
+
+/// Highest uid of system accounts (`SYS_UID_MAX` in /etc/login.defs).
+fn sys_uid_max() -> u32 {
+    std::fs::read_to_string("/etc/login.defs")
+        .ok()
+        .and_then(|d| {
+            d.lines().find_map(|l| {
+                let mut w = l.split_whitespace();
+                (w.next() == Some("SYS_UID_MAX")).then(|| w.next()?.parse().ok())?
+            })
+        })
+        .unwrap_or(999)
+}
+
+fn nologin_shell() -> &'static str {
+    ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("/bin/false")
+}
+
+fn private_tmp(path: &Path) -> bool {
+    ["/tmp", "/var/tmp", "/dev/shm"]
+        .iter()
+        .any(|t| path.starts_with(t))
+}
+
+/// Refuse config and TLS files that users other than root could change: the
+/// service would trust whatever they put there, with its capabilities.
+fn check_data_files(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceError> {
+    let files = [
+        ("config", opts.config.as_path()),
+        ("CA certificate", cfg.tls.ca_cert.as_path()),
+        ("certificate", cfg.tls.cert.as_path()),
+        ("private key", cfg.tls.key.as_path()),
+    ];
+    for (what, path) in files {
+        let abs = super::absolute(path);
+        if let Some(why) = writable_by_others(&abs) {
+            return Err(ServiceError::Config(format!(
+                "refusing to install: the {what} {} is not protected ({why}). The service \
+                 runs with elevated capabilities, so keep its files where only root can \
+                 write, such as /etc/flanager (the default).",
+                abs.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceError> {
+    if let Some(uid) = user_uid(SERVICE_USER)
+        && uid > sys_uid_max()
+    {
+        return Err(ServiceError::Config(format!(
+            "refusing to install: a regular account named '{SERVICE_USER}' (uid {uid}) exists; \
+             the service needs its own system account"
+        )));
+    }
+    check_data_files(opts, cfg)?;
+    let exe_problem = writable_by_others(&opts.exe);
+    let target = match &exe_problem {
+        None => opts.exe.clone(),
+        Some(_) => Path::new(INSTALL_DIR).join(
+            opts.exe
+                .file_name()
+                .unwrap_or_else(|| "flanager-agent".as_ref()),
+        ),
+    };
+    let docker_group = needs_docker_group(&cfg.docker) && group_exists("docker");
+    let unit = render_unit(
+        &target,
+        &opts.config,
+        docker_group,
+        cfg.allow_actions,
+        cfg.full_process_visibility,
+    );
+    let key = super::absolute(&cfg.tls.key);
+    let mut plan = Vec::new();
+    if let Some(why) = &exe_problem {
+        plan.push(format!(
+            "copy {} to {} ({why})",
+            opts.exe.display(),
+            target.display()
+        ));
+    }
+    if !user_exists(SERVICE_USER) {
+        plan.push(format!("create system user '{SERVICE_USER}'"));
+    }
+    plan.push(format!(
+        "make {} readable by group '{SERVICE_USER}' only (chgrp + chmod 640)",
+        key.display()
+    ));
+    if docker_group {
+        plan.push("grant root-equivalent Docker socket access via the docker group".into());
+    }
+    plan.push(format!("write {}", unit_path().display()));
+    plan.push(format!(
+        "systemctl daemon-reload && systemctl enable --now {SERVICE_NAME}"
+    ));
+
+    if opts.dry_run {
+        println!("Would:");
+        for p in &plan {
+            println!("  - {p}");
+        }
+        println!("\n{}:\n{unit}", unit_path().display());
+        return Ok(());
+    }
+    if !is_root() {
+        return Err(ServiceError::NotPrivileged(
+            "installing a systemd unit needs root; re-run with sudo".into(),
+        ));
+    }
+
+    if exe_problem.is_some() {
+        copy_binary(&opts.exe, &target)?;
+        if let Some(why) = writable_by_others(&target) {
+            return Err(ServiceError::Failed(format!(
+                "refusing to install: {why}; fix the permissions of {INSTALL_DIR}"
+            )));
+        }
+        println!("copied the agent to {}", target.display());
+    }
+    if !user_exists(SERVICE_USER) {
+        run_cmd(
+            "useradd",
+            &[
+                "--system",
+                "--no-create-home",
+                "--home-dir",
+                "/nonexistent",
+                "--shell",
+                nologin_shell(),
+                SERVICE_USER,
+            ],
+        )?;
+        println!("created system user '{SERVICE_USER}'");
+    }
+    // The key is root-owned (checked above); give the service group read access.
+    let key_s = key.to_string_lossy().into_owned();
+    run_cmd("chgrp", &[SERVICE_USER, &key_s])?;
+    run_cmd("chmod", &["640", &key_s])?;
+
+    std::fs::write(unit_path(), unit).map_err(|e| {
+        ServiceError::Failed(format!("cannot write {}: {e}", unit_path().display()))
+    })?;
+    println!("wrote {}", unit_path().display());
+    run_cmd("systemctl", &["daemon-reload"])?;
+    run_cmd("systemctl", &["enable", SERVICE_NAME])?;
+    run_cmd("systemctl", &["restart", SERVICE_NAME])
+        .and_then(|_| run_cmd("systemctl", &["is-active", "--quiet", SERVICE_NAME]))
+        .map_err(|e| ServiceError::Failed(format!(
+            "{e}. Check permissions for {SERVICE_USER}, the listening port and journalctl -u {SERVICE_NAME}"
+        )))?;
+    println!("enabled and started {SERVICE_NAME}.service");
+    if needs_docker_group(&cfg.docker) && !docker_group {
+        println!(
+            "note: no 'docker' group found; container metrics stay off until Docker is installed and the unit is reinstalled"
+        );
+    }
+    firewall_hint(cfg.listen.port());
+    Ok(())
+}
+
+/// Copy the binary into place atomically: write a temporary file next to the
+/// target and rename it over (the old binary may be running).
+fn copy_binary(from: &Path, to: &Path) -> Result<(), ServiceError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let fail = |what: &str, e: std::io::Error| ServiceError::Failed(format!("{what}: {e}"));
+    let dir = to.parent().unwrap_or(Path::new("/"));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir)
+        .map_err(|e| fail(&format!("cannot create {}", dir.display()), e))?;
+    if let Some(why) = writable_by_others(dir) {
+        return Err(ServiceError::Failed(format!(
+            "unsafe install directory: {why}"
+        )));
+    }
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| fail("cannot stage agent", e))?;
+    let mut source = std::fs::File::open(from).map_err(|e| fail("cannot read agent", e))?;
+    std::io::copy(&mut source, &mut tmp)
+        .and_then(|_| {
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
+        })
+        .and_then(|_| tmp.persist(to).map_err(|e| e.error))
+        .map_err(|e| fail(&format!("cannot copy the binary to {}", to.display()), e))?;
+    Ok(())
+}
+
+/// The binary a unit file runs (first word of `ExecStart=`).
+fn unit_binary(unit: &str) -> Option<PathBuf> {
+    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let word = if let Some(rest) = line.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next()?),
+                '"' => break,
+                c => out.push(c),
+            }
+        }
+        out
+    } else {
+        line.split_whitespace().next()?.to_string()
+    };
+    Some(PathBuf::from(word.replace("%%", "%").replace("$$", "$")))
+}
+
+fn firewall_hint(port: u16) {
+    if run_cmd("systemctl", &["is-active", "--quiet", "firewalld"]).is_ok() {
+        println!(
+            "firewalld is active; to accept clients run:\n  firewall-cmd --permanent --add-port={port}/tcp && firewall-cmd --reload"
+        );
+    } else if Path::new("/usr/sbin/ufw").exists() {
+        println!("if ufw is enabled, allow clients with:\n  ufw allow {port}/tcp");
+    }
+}
+
+pub fn uninstall(dry_run: bool) -> Result<(), ServiceError> {
+    let path = unit_path();
+    if dry_run {
+        println!(
+            "Would: systemctl disable --now {SERVICE_NAME}; remove {}; systemctl daemon-reload",
+            path.display()
+        );
+        return Ok(());
+    }
+    if !is_root() {
+        return Err(ServiceError::NotPrivileged(
+            "removing a systemd unit needs root; re-run with sudo".into(),
+        ));
+    }
+    remove_unit(&path, |args| run_cmd("systemctl", args))
+}
+
+fn remove_unit(
+    path: &Path,
+    mut systemctl: impl FnMut(&[&str]) -> Result<String, ServiceError>,
+) -> Result<(), ServiceError> {
+    if !path.exists() {
+        return Err(ServiceError::Failed(format!(
+            "{} not found; nothing to uninstall",
+            path.display()
+        )));
+    }
+    let binary = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|u| unit_binary(&u));
+    let incomplete = |reason: ServiceError| {
+        ServiceError::Failed(format!(
+            "{reason}. Kept the unit and executable. Check systemctl status {SERVICE_NAME} and retry uninstall."
+        ))
+    };
+    systemctl(&["disable", "--now", SERVICE_NAME]).map_err(incomplete)?;
+    let state = systemctl(&["show", "--property=ActiveState", "--value", SERVICE_NAME])
+        .map_err(incomplete)?;
+    if state.trim() != "inactive" {
+        return Err(incomplete(ServiceError::Failed(format!(
+            "cannot confirm {SERVICE_NAME} stopped (ActiveState={:?})",
+            state.trim()
+        ))));
+    }
+    std::fs::remove_file(path)
+        .map_err(|e| ServiceError::Failed(format!("cannot remove {}: {e}", path.display())))?;
+    systemctl(&["daemon-reload"])?;
+    // Remove the copy `install` made (only ever inside its own directory).
+    if let Some(bin) = binary
+        && bin.parent() == Some(Path::new(INSTALL_DIR))
+    {
+        match std::fs::remove_file(&bin) {
+            Ok(()) => {
+                println!("removed {}", bin.display());
+                let _ = std::fs::remove_dir(INSTALL_DIR);
+            }
+            Err(e) => println!("note: could not remove {}: {e}", bin.display()),
+        }
+    }
+    println!(
+        "stopped and removed {SERVICE_NAME}.service (config, certificates and the '{SERVICE_USER}' user were left in place)"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_keeps_unit_until_shutdown_is_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.service");
+        std::fs::write(&path, "[Service]\nExecStart=/bin/true\n").unwrap();
+        for (fail, state) in [
+            ("disable", ""),
+            ("show", ""),
+            ("", "active"),
+            ("", "deactivating"),
+            ("", ""),
+        ] {
+            let result = remove_unit(&path, |args| {
+                assert!(matches!(args[0], "disable" | "show"));
+                if args[0] == fail {
+                    return Err(ServiceError::Failed("systemctl failed".into()));
+                }
+                Ok(state.into())
+            });
+            assert!(result.unwrap_err().to_string().contains("retry uninstall"));
+            assert!(path.exists());
+        }
+        let mut calls = Vec::new();
+        remove_unit(&path, |args| {
+            calls.push(args.join(" "));
+            assert_eq!(path.exists(), args[0] != "daemon-reload");
+            Ok("inactive\n".into())
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "disable --now flanager-agent",
+                "show --property=ActiveState --value flanager-agent",
+                "daemon-reload",
+            ]
+        );
+    }
+
+    #[test]
+    fn docker_group_requires_explicit_daemon_socket() {
+        use flanager_collect::DockerEndpoint;
+        for value in [
+            None,
+            Some(""),
+            Some("/run/user/1000/docker.sock"),
+            Some("/var/run/docker.sock"),
+        ] {
+            let group = needs_docker_group(&DockerEndpoint::from_config(value));
+            let unit = render_unit(
+                Path::new("/bin/agent"),
+                Path::new("/etc/agent.toml"),
+                group,
+                false,
+                false,
+            );
+            assert_eq!(
+                unit.contains("SupplementaryGroups=docker"),
+                value == Some("/var/run/docker.sock")
+            );
+        }
+    }
+
+    #[test]
+    fn notifies_systemd_over_the_supplied_socket() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let socket = UnixDatagram::bind(&path).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        notify_ready(path.as_os_str()).unwrap();
+        let mut buf = [0; 32];
+        let n = socket.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+        drop(socket);
+        assert!(notify_ready(path.as_os_str()).is_err());
+    }
+
+    #[test]
+    fn unit_contents() {
+        let u = render_unit(
+            Path::new("/usr/local/bin/flanager-agent"),
+            Path::new("/etc/flanager/agent.toml"),
+            true,
+            false,
+            false,
+        );
+        assert!(u.contains(
+            "ExecStart=/usr/local/bin/flanager-agent agent --config /etc/flanager/agent.toml\n"
+        ));
+        assert!(u.contains("Type=notify\n"));
+        assert!(u.contains("User=flanager\n"));
+        assert!(u.contains("SupplementaryGroups=docker\n"));
+        assert!(u.contains("AmbientCapabilities=CAP_SYS_PTRACE\n"));
+        assert!(!u.contains("CAP_KILL"));
+        assert!(u.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn unit_with_actions_and_spaces() {
+        let u = render_unit(
+            Path::new("/opt/my tools/flanager"),
+            Path::new("/etc/flanager/agent.toml"),
+            false,
+            true,
+            true,
+        );
+        assert!(u.contains("ExecStart=\"/opt/my tools/flanager\" agent"));
+        assert_eq!(
+            unit_binary(&u).unwrap(),
+            Path::new("/opt/my tools/flanager")
+        );
+        assert!(u.contains("CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_KILL"));
+        assert!(!u.contains("SupplementaryGroups"));
+    }
+
+    #[test]
+    fn unit_escapes_specifiers_and_bounds_resources() {
+        let u = render_unit(
+            Path::new("/opt/100%/$HOME/flanager"),
+            Path::new("/etc/flanager/agent.toml"),
+            false,
+            false,
+            false,
+        );
+        assert!(
+            u.contains("ExecStart=/opt/100%%/$$HOME/flanager agent"),
+            "{u}"
+        );
+        assert_eq!(
+            unit_binary(&u).unwrap(),
+            Path::new("/opt/100%/$HOME/flanager")
+        );
+        for line in [
+            "MemoryMax=",
+            "TasksMax=",
+            "CPUQuota=",
+            "OOMScoreAdjust=",
+            "RestartPreventExitStatus=2 3",
+        ] {
+            assert!(u.contains(line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn root_only_paths() {
+        assert_eq!(writable_by_others(Path::new("/etc/passwd")), None);
+        assert!(writable_by_others(Path::new("/usr/bin")).is_none());
+        assert!(writable_by_others(Path::new("/tmp/flanager")).is_some());
+        // The source tree belongs to the user running the tests.
+        let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(writable_by_others(&own).is_some());
+        }
+    }
+}

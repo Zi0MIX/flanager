@@ -1,0 +1,27 @@
+[package]
+name = "flanager-ui"
+description = "flanager native desktop UI (egui/wgpu) and connection manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+flanager-proto.workspace = true
+flanager-collect.workspace = true
+eframe = { version = "0.33", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "accesskit"] }
+# eframe enables no wgpu backends by itself: DX12, Vulkan, Metal and a GLES fallback (VMs without Vulkan).
+wgpu = "27"
+egui_extras = { version = "0.33", default-features = false }
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+sysinfo.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+flanager-proto = { workspace = true, features = ["keygen"] }

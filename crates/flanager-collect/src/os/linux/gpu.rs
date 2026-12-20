@@ -1,0 +1,803 @@
+//! GPUs from DRM sysfs (`/sys/class/drm/card*/device`) and per-process GPU
+//! usage from DRM `fdinfo` (`Documentation/gpu/drm-usage-stats.rst`).
+//!
+//! NVIDIA devices are listed here only as named placeholders; their metrics
+//! come from NVML (wired by the parent provider).
+//!
+//! Per-process attribution: processes are scanned for `/dev/dri/*` fds once
+//! when first seen, then every 5 s if they hold DRM fds and every ~30 s
+//! otherwise. Only the `fdinfo` of known DRM fds is read on each sample.
+//! Clients are deduplicated by `(device, drm-client-id)` because one client
+//! can be reachable through several (dup'ed or inherited) fds.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use flanager_proto::types::{GpuStats, ProcessRow};
+
+use super::power::{RuntimePm, poll_allowed};
+use super::{read_trim, read_u64};
+
+const VENDOR_NVIDIA: u16 = 0x10de;
+const RESCAN_GPU_PROC: Duration = Duration::from_secs(5);
+const RESCAN_OTHER_PROC: Duration = Duration::from_secs(30);
+
+/// Drivers that publish `drm-engine-*` / `drm-cycles-*` usage in fdinfo.
+const FDINFO_DRIVERS: &[&str] = &[
+    "amdgpu", "i915", "xe", "msm", "panfrost", "panthor", "v3d", "etnaviv", "lima",
+];
+/// Firmware framebuffers that are not GPUs.
+const SKIP_DRIVERS: &[&str] = &[
+    "simpledrm",
+    "efidrm",
+    "vesadrm",
+    "ofdrm",
+    "simple-framebuffer",
+];
+
+#[derive(Debug, Clone)]
+struct Card {
+    name: String,
+    is_nvidia: bool,
+    fdinfo: bool,
+    busy: Option<PathBuf>,
+    vram_used: Option<PathBuf>,
+    vram_total: Option<PathBuf>,
+    /// `mem_info_vram_total`, read once: capacity does not change.
+    vram_total_bytes: Option<u64>,
+    temp: Option<PathBuf>,
+    /// Instantaneous or averaged power in microwatts.
+    power: Option<PathBuf>,
+    /// Cumulative energy in microjoules (power derived from deltas).
+    energy: Option<PathBuf>,
+    /// Set when the device can runtime-suspend (laptop discrete GPUs).
+    pm: Option<RuntimePm>,
+}
+
+pub(super) struct DrmGpus {
+    cards: Vec<Card>,
+    /// DRM node name (`card0`, `renderD128`) -> index into `cards`.
+    nodes: HashMap<String, usize>,
+    util: Vec<Option<f32>>,
+    /// Last `mem_info_vram_used` reading per card, refreshed with `util`.
+    vram_used: Vec<Option<u64>>,
+    energy_prev: Vec<Option<(u64, Instant)>>,
+    fd: Option<FdScanner>,
+}
+
+fn vendor_name(v: u16) -> Option<&'static str> {
+    Some(match v {
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        VENDOR_NVIDIA => "NVIDIA",
+        0x1af4 => "Virtio",
+        0x1234 => "QEMU",
+        0x15ad => "VMware",
+        0x1a03 => "ASPEED",
+        0x1414 => "Microsoft",
+        0x102b => "Matrox",
+        0x5143 => "Qualcomm",
+        _ => return None,
+    })
+}
+
+fn parse_hex_u16(s: &str) -> Option<u16> {
+    u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
+fn is_card_node(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn read_card(dev: &Path) -> Option<Card> {
+    let driver = std::fs::read_link(dev.join("driver"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    if driver.as_deref().is_some_and(|d| SKIP_DRIVERS.contains(&d)) {
+        return None;
+    }
+    let vendor = read_trim(dev.join("vendor")).and_then(|v| parse_hex_u16(&v));
+    let device = read_trim(dev.join("device")).and_then(|v| parse_hex_u16(&v));
+    let name = ["product_name", "label"]
+        .iter()
+        .find_map(|f| read_trim(dev.join(f)).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| {
+            let v = vendor
+                .and_then(vendor_name)
+                .map(str::to_string)
+                .or_else(|| vendor.map(|v| format!("0x{v:04x}")))
+                .or_else(|| driver.clone())
+                .unwrap_or_else(|| "Unknown".into());
+            match device {
+                Some(d) => format!("{v} GPU 0x{d:04x}"),
+                None => format!("{v} GPU"),
+            }
+        });
+
+    let existing = |f: &str| Some(dev.join(f)).filter(|p| p.exists());
+    let hwmon = std::fs::read_dir(dev.join("hwmon"))
+        .ok()
+        .and_then(|rd| rd.flatten().map(|e| e.path()).min());
+    let (temp, power, energy) = match &hwmon {
+        Some(h) => {
+            // amdgpu labels temp1 "edge"; prefer it over junction/mem.
+            let temp = (1..=4)
+                .find(|i| read_trim(h.join(format!("temp{i}_label"))).as_deref() == Some("edge"))
+                .map(|i| h.join(format!("temp{i}_input")))
+                .or_else(|| Some(h.join("temp1_input")))
+                .filter(|p| p.exists());
+            let power = ["power1_average", "power1_input"]
+                .iter()
+                .map(|f| h.join(f))
+                .find(|p| read_u64(p).is_some());
+            let energy = Some(h.join("energy1_input")).filter(|p| read_u64(p).is_some());
+            (temp, power, energy)
+        }
+        None => (None, None, None),
+    };
+    let vram_total = existing("mem_info_vram_total");
+    Some(Card {
+        name,
+        is_nvidia: vendor == Some(VENDOR_NVIDIA),
+        fdinfo: driver
+            .as_deref()
+            .is_some_and(|d| FDINFO_DRIVERS.contains(&d)),
+        busy: existing("gpu_busy_percent"),
+        vram_used: existing("mem_info_vram_used"),
+        vram_total_bytes: vram_total.as_ref().and_then(read_u64),
+        vram_total,
+        temp,
+        power,
+        energy,
+        pm: RuntimePm::probe(dev),
+    })
+}
+
+fn read_busy(c: &Card) -> Option<f32> {
+    c.busy
+        .as_ref()
+        .and_then(read_u64)
+        .map(|v| (v as f32).clamp(0.0, 100.0))
+}
+
+impl DrmGpus {
+    pub fn discover() -> Self {
+        Self::discover_at(Path::new("/sys/class/drm"))
+    }
+
+    fn discover_at(root: &Path) -> Self {
+        let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_str()?.to_string();
+                        let dev = std::fs::canonicalize(e.path().join("device")).ok()?;
+                        Some((name, dev))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort_by_key(|(n, _)| {
+            let num: u32 = n
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .unwrap_or(u32::MAX);
+            (!is_card_node(n), num)
+        });
+
+        let mut cards = Vec::new();
+        let mut devs: Vec<PathBuf> = Vec::new();
+        let mut nodes = HashMap::new();
+        for (name, dev) in &entries {
+            if !is_card_node(name) || devs.contains(dev) {
+                continue;
+            }
+            if let Some(card) = read_card(dev) {
+                nodes.insert(name.clone(), cards.len());
+                devs.push(dev.clone());
+                cards.push(card);
+            }
+        }
+        // Render nodes map to the card that shares their device.
+        for (name, dev) in &entries {
+            if name.starts_with("renderD")
+                && let Some(i) = devs.iter().position(|d| d == dev)
+            {
+                nodes.insert(name.clone(), i);
+            }
+        }
+        let n = cards.len();
+        let fd = cards.iter().any(|c| c.fdinfo).then(FdScanner::default);
+        Self {
+            cards,
+            nodes,
+            util: vec![None; n],
+            vram_used: vec![None; n],
+            energy_prev: vec![None; n],
+            fd,
+        }
+    }
+
+    fn visible(&self, nvml_present: bool) -> impl Iterator<Item = (usize, &Card)> {
+        self.cards
+            .iter()
+            .enumerate()
+            .filter(move |(_, c)| !(nvml_present && c.is_nvidia))
+    }
+
+    /// GPU names for static info. With NVML present, NVIDIA cards are
+    /// omitted here because NVML supplies their exact names.
+    pub fn names(&self, nvml_present: bool) -> Vec<String> {
+        self.visible(nvml_present)
+            .map(|(_, c)| c.name.clone())
+            .collect()
+    }
+
+    /// Read device utilization and VRAM in use (cheap: two sysfs files per
+    /// AMD card) and return the maximum utilization, for
+    /// `HostSummary.gpu_max_pct`. Runtime-suspended cards count as idle
+    /// without being touched and keep their last VRAM reading; power-managed
+    /// cards are read only occasionally (see [`super::power`]).
+    pub fn sample_util(&mut self) -> Option<f32> {
+        let now = Instant::now();
+        for (i, c) in self.cards.iter_mut().enumerate() {
+            if c.busy.is_none() && c.vram_used.is_none() {
+                continue;
+            }
+            if c.pm.as_ref().is_some_and(RuntimePm::asleep) {
+                if c.busy.is_some() {
+                    self.util[i] = Some(0.0);
+                }
+            } else if poll_allowed(&mut c.pm, now, false) {
+                self.util[i] = read_busy(c);
+                self.vram_used[i] = c.vram_used.as_ref().and_then(read_u64);
+            }
+        }
+        self.util.iter().flatten().copied().reduce(f32::max)
+    }
+
+    /// `(used, total)` dedicated VRAM per visible card, as of the last
+    /// `sample_util`, for `HostSummary`.
+    pub fn summary_vram(
+        &self,
+        nvml_present: bool,
+    ) -> impl Iterator<Item = (Option<u64>, Option<u64>)> + '_ {
+        self.visible(nvml_present)
+            .map(|(i, c)| (self.vram_used[i], c.vram_total_bytes))
+    }
+
+    /// Fill `gpus` with DRM devices and attribute per-process GPU usage.
+    /// Uses the utilization read by the preceding `sample_util`.
+    pub fn detail(
+        &mut self,
+        gpus: &mut Vec<GpuStats>,
+        rows: &mut [ProcessRow],
+        nvml_present: bool,
+    ) -> Vec<String> {
+        let mut notes = Vec::new();
+        let attribution = match &mut self.fd {
+            Some(fd) => {
+                let a = fd.scan(rows, &self.nodes, self.cards.len());
+                if a.denied > 0 {
+                    notes.push(format!(
+                        "Per-process GPU usage is not visible for {} processes owned by other \
+                         users; set full_process_visibility = true in agent.toml and reinstall the \
+                         service (or run the agent as root) to attribute all GPU load.",
+                        a.denied
+                    ));
+                }
+                Some(a)
+            }
+            None => None,
+        };
+
+        let now = Instant::now();
+        let visible: Vec<usize> = self.visible(nvml_present).map(|(i, _)| i).collect();
+        for i in visible {
+            if !poll_allowed(&mut self.cards[i].pm, now, true) {
+                let c = &self.cards[i];
+                notes.push(format!(
+                    "{} is powered down (runtime suspend); it is not read until it wakes, so the agent does not keep it awake.",
+                    c.name
+                ));
+                gpus.push(GpuStats {
+                    name: c.name.clone(),
+                    util_pct: Some(0.0),
+                    ..Default::default()
+                });
+                self.energy_prev[i] = None;
+                continue;
+            }
+            if self.cards[i].pm.is_some() {
+                // Throttled in the background tier; fresh while watched.
+                self.util[i] = read_busy(&self.cards[i]);
+            }
+            let c = &self.cards[i];
+            let mut power_watts = c
+                .power
+                .as_ref()
+                .and_then(read_u64)
+                .map(|uw| uw as f32 / 1e6);
+            if let Some(e) = c.energy.as_ref().and_then(read_u64) {
+                if let Some((prev, at)) = self.energy_prev[i] {
+                    let secs = now.duration_since(at).as_secs_f64();
+                    if power_watts.is_none() && secs > 0.0 && e >= prev {
+                        power_watts = Some(((e - prev) as f64 / secs / 1e6) as f32);
+                    }
+                }
+                self.energy_prev[i] = Some((e, now));
+            }
+            let util_pct = self.util[i];
+            let vram_used_bytes = c.vram_used.as_ref().and_then(read_u64);
+            let (unattributed_util_pct, unattributed_vram_bytes) = match &attribution {
+                Some(a) if a.complete() && c.fdinfo => (
+                    crate::gpu::unattributed_util(
+                        util_pct,
+                        a.util[i].as_ref().map(|v| v.iter().copied()),
+                    ),
+                    crate::gpu::unattributed_vram(vram_used_bytes, Some(a.vram[i].iter().copied())),
+                ),
+                _ => (None, None),
+            };
+            gpus.push(GpuStats {
+                name: c.name.clone(),
+                util_pct,
+                vram_used_bytes,
+                vram_total_bytes: c.vram_total.as_ref().and_then(read_u64),
+                temp_c: c
+                    .temp
+                    .as_ref()
+                    .and_then(super::read_i64)
+                    .map(|m| m as f32 / 1000.0),
+                power_watts,
+                unattributed_util_pct,
+                unattributed_vram_bytes,
+            });
+        }
+        notes
+    }
+}
+
+/// Per-card attribution from one fdinfo pass.
+struct Attribution {
+    /// Per card: each attributed process's utilization; `None` when some
+    /// client's utilization is not known yet (first sight, no deltas).
+    util: Vec<Option<Vec<f32>>>,
+    /// Per card: each attributed process's VRAM (`None` = not reported).
+    vram: Vec<Vec<Option<u64>>>,
+    /// Processes whose fds could not be inspected.
+    denied: usize,
+}
+
+impl Attribution {
+    fn complete(&self) -> bool {
+        self.denied == 0
+    }
+}
+
+#[derive(Debug)]
+struct ProcFds {
+    /// (fd number, card index)
+    fds: Vec<(u32, usize)>,
+    denied: bool,
+    next_scan: Instant,
+    seen: u64,
+}
+
+#[derive(Debug)]
+struct ClientPrev {
+    engines: HashMap<String, u64>,
+    cycles: HashMap<String, (u64, u64)>,
+    at: Instant,
+    seen: u64,
+}
+
+#[derive(Default)]
+struct FdScanner {
+    procs: HashMap<(u32, u64), ProcFds>,
+    clients: HashMap<(usize, u64), ClientPrev>,
+    round: u64,
+}
+
+enum FdScan {
+    Fds(Vec<(u32, usize)>),
+    Denied,
+}
+
+fn scan_fds(pid: u32, nodes: &HashMap<String, usize>) -> FdScan {
+    let rd = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return FdScan::Denied,
+        Err(_) => return FdScan::Fds(Vec::new()),
+    };
+    let mut fds = Vec::new();
+    for e in rd.flatten() {
+        let Some(fd) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(target) = std::fs::read_link(e.path()) else {
+            continue;
+        };
+        let Ok(rest) = target.strip_prefix("/dev/dri") else {
+            continue;
+        };
+        if let Some(&card) = rest.to_str().and_then(|n| nodes.get(n)) {
+            fds.push((fd, card));
+        }
+    }
+    FdScan::Fds(fds)
+}
+
+impl FdScanner {
+    fn scan(
+        &mut self,
+        rows: &mut [ProcessRow],
+        nodes: &HashMap<String, usize>,
+        ncards: usize,
+    ) -> Attribution {
+        self.round += 1;
+        let round = self.round;
+        let now = Instant::now();
+        let mut out = Attribution {
+            util: vec![Some(Vec::new()); ncards],
+            vram: vec![Vec::new(); ncards],
+            denied: 0,
+        };
+        let mut seen_clients: HashSet<(usize, u64)> = HashSet::new();
+
+        // Lowest PID first, so a client shared between processes is
+        // attributed deterministically (normally to the parent).
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i].pid);
+        for i in order {
+            let row = &mut rows[i];
+            // Kernel threads own no fds.
+            if row.pid == 2 || row.ppid == Some(2) {
+                continue;
+            }
+            let entry = self
+                .procs
+                .entry((row.pid, row.start_time_unix))
+                .or_insert_with(|| ProcFds {
+                    fds: Vec::new(),
+                    denied: false,
+                    next_scan: now,
+                    seen: round,
+                });
+            entry.seen = round;
+            if now >= entry.next_scan {
+                match scan_fds(row.pid, nodes) {
+                    FdScan::Fds(fds) => {
+                        entry.denied = false;
+                        entry.fds = fds;
+                    }
+                    FdScan::Denied => {
+                        entry.denied = true;
+                        entry.fds.clear();
+                    }
+                }
+                // Stagger rescans of fd-less processes by PID.
+                entry.next_scan = now
+                    + if entry.fds.is_empty() {
+                        RESCAN_OTHER_PROC + Duration::from_millis(u64::from(row.pid % 10_000))
+                    } else {
+                        RESCAN_GPU_PROC
+                    };
+            }
+            if entry.denied {
+                out.denied += 1;
+                continue;
+            }
+            if entry.fds.is_empty() {
+                continue;
+            }
+
+            // Per card for this process: (util sum, util known, vram sum).
+            let mut per_card: HashMap<usize, (f32, bool, Option<u64>)> = HashMap::new();
+            for &(fd, card) in &entry.fds {
+                let Ok(text) = std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", row.pid))
+                else {
+                    continue;
+                };
+                let info = parse_fdinfo(&text);
+                let Some(client) = info.client_id else {
+                    continue;
+                };
+                if !seen_clients.insert((card, client)) {
+                    continue;
+                }
+                let read_at = Instant::now();
+                let pct = match self.clients.get(&(card, client)) {
+                    Some(prev) => info.util_since(prev, read_at),
+                    None => None,
+                };
+                self.clients.insert(
+                    (card, client),
+                    ClientPrev {
+                        engines: info.engines.iter().cloned().collect(),
+                        cycles: info.cycles_with_totals(),
+                        at: read_at,
+                        seen: round,
+                    },
+                );
+                let has_usage = !info.engines.is_empty() || !info.cycles.is_empty();
+                let slot = per_card.entry(card).or_insert((0.0, true, None));
+                match pct {
+                    Some(p) => slot.0 += p,
+                    None if has_usage => slot.1 = false,
+                    None => {}
+                }
+                if let Some(v) = info.vram {
+                    slot.2 = Some(slot.2.unwrap_or(0) + v);
+                }
+            }
+
+            let mut gpu_pct: Option<f32> = None;
+            let mut vram: Option<u64> = None;
+            for (card, (pct, known, v)) in per_card {
+                let pct = pct.min(100.0);
+                if known {
+                    gpu_pct = Some(gpu_pct.map_or(pct, |g| g.max(pct)));
+                    if let Some(list) = &mut out.util[card] {
+                        list.push(pct);
+                    }
+                } else {
+                    out.util[card] = None;
+                }
+                out.vram[card].push(v);
+                if let Some(v) = v {
+                    vram = Some(vram.unwrap_or(0) + v);
+                }
+            }
+            if gpu_pct.is_some() {
+                row.gpu_pct = gpu_pct;
+            }
+            if vram.is_some() {
+                row.gpu_vram_bytes = vram;
+            }
+        }
+        self.procs.retain(|_, p| p.seen == round);
+        self.clients.retain(|_, c| c.seen == round);
+        out
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct FdInfo {
+    client_id: Option<u64>,
+    /// Busy time per engine class in nanoseconds.
+    engines: Vec<(String, u64)>,
+    capacity: HashMap<String, u32>,
+    cycles: Vec<(String, u64)>,
+    total_cycles: HashMap<String, u64>,
+    /// Device-local memory in bytes.
+    vram: Option<u64>,
+}
+
+impl FdInfo {
+    fn cap(&self, engine: &str) -> f64 {
+        f64::from(self.capacity.get(engine).copied().unwrap_or(1).max(1))
+    }
+
+    fn cycles_with_totals(&self) -> HashMap<String, (u64, u64)> {
+        self.cycles
+            .iter()
+            .filter_map(|(e, c)| Some((e.clone(), (*c, *self.total_cycles.get(e)?))))
+            .collect()
+    }
+
+    /// Busiest engine's utilization since `prev`, in percent.
+    fn util_since(&self, prev: &ClientPrev, now: Instant) -> Option<f32> {
+        let mut best: Option<f64> = None;
+        let mut take = |v: f64| best = Some(best.map_or(v, |b| b.max(v)));
+        let wall_ns = now.duration_since(prev.at).as_nanos() as f64;
+        if wall_ns > 0.0 {
+            for (e, ns) in &self.engines {
+                if let Some(p) = prev.engines.get(e) {
+                    take(ns.saturating_sub(*p) as f64 / wall_ns / self.cap(e) * 100.0);
+                }
+            }
+        }
+        for (e, (c, total)) in self.cycles_with_totals() {
+            if let Some((pc, pt)) = prev.cycles.get(&e) {
+                let dt = total.saturating_sub(*pt);
+                if dt > 0 {
+                    take(c.saturating_sub(*pc) as f64 / dt as f64 / self.cap(&e) * 100.0);
+                }
+            }
+        }
+        best.map(|b| b.clamp(0.0, 100.0) as f32)
+    }
+}
+
+/// "123 KiB" -> bytes.
+fn parse_mem(v: &str) -> Option<u64> {
+    let mut it = v.split_whitespace();
+    let n: u64 = it.next()?.parse().ok()?;
+    let mult = match it.next() {
+        None => 1,
+        Some("KiB") => 1 << 10,
+        Some("MiB") => 1 << 20,
+        Some("GiB") => 1 << 30,
+        Some(_) => return None,
+    };
+    Some(n * mult)
+}
+
+fn parse_fdinfo(text: &str) -> FdInfo {
+    let mut info = FdInfo::default();
+    let mut resident_local: Option<u64> = None;
+    let mut legacy_vram: Option<u64> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let v = v.trim();
+        if k == "drm-client-id" {
+            info.client_id = v.parse().ok();
+        } else if let Some(e) = k.strip_prefix("drm-engine-capacity-") {
+            if let Ok(n) = v.parse() {
+                info.capacity.insert(e.to_string(), n);
+            }
+        } else if let Some(e) = k.strip_prefix("drm-engine-") {
+            if let Some(ns) = v.strip_suffix("ns").and_then(|n| n.trim().parse().ok()) {
+                info.engines.push((e.to_string(), ns));
+            }
+        } else if let Some(e) = k.strip_prefix("drm-total-cycles-") {
+            if let Ok(n) = v.parse() {
+                info.total_cycles.insert(e.to_string(), n);
+            }
+        } else if let Some(e) = k.strip_prefix("drm-cycles-") {
+            if let Ok(n) = v.parse() {
+                info.cycles.push((e.to_string(), n));
+            }
+        } else if let Some(region) = k.strip_prefix("drm-resident-") {
+            if (region.starts_with("vram") || region.starts_with("local"))
+                && let Some(b) = parse_mem(v)
+            {
+                resident_local = Some(resident_local.unwrap_or(0) + b);
+            }
+        } else if k == "drm-memory-vram" {
+            legacy_vram = parse_mem(v);
+        }
+    }
+    info.vram = resident_local.or(legacy_vram);
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AMDGPU: &str = "pos:\t0\nflags:\t02100002\nmnt_id:\t26\nino:\t1083\n\
+drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-pdev:\t0000:03:00.0\npasid:\t32771\n\
+drm-memory-vram:\t524288 KiB\ndrm-memory-gtt:\t2048 KiB\ndrm-memory-cpu:\t0 KiB\n\
+drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 ns\n";
+
+    #[test]
+    fn parses_amdgpu_fdinfo() {
+        let i = parse_fdinfo(AMDGPU);
+        assert_eq!(i.client_id, Some(42));
+        assert_eq!(i.vram, Some(512 << 20));
+        assert_eq!(i.engines[0], ("gfx".to_string(), 1_000_000_000));
+        assert_eq!(i.engines.len(), 3);
+    }
+
+    #[test]
+    fn resident_vram_preferred_and_capacity() {
+        let t = "drm-client-id: 7\ndrm-memory-vram: 100 KiB\ndrm-resident-vram0: 2 MiB\n\
+                 drm-resident-system0: 9 MiB\ndrm-total-local0: 99 MiB\ndrm-resident-local0: 1 MiB\n\
+                 drm-engine-capacity-video: 2\ndrm-engine-video: 10 ns\n";
+        let i = parse_fdinfo(t);
+        assert_eq!(i.vram, Some(3 << 20));
+        assert_eq!(i.capacity["video"], 2);
+        assert_eq!(i.engines, vec![("video".to_string(), 10)]);
+        assert_eq!(parse_mem("5"), Some(5));
+        assert_eq!(parse_mem("5 TiB"), None);
+    }
+
+    #[test]
+    fn engine_util_from_deltas() {
+        let t0 = Instant::now();
+        let prev = ClientPrev {
+            engines: [("gfx".to_string(), 0u64), ("video".to_string(), 0)].into(),
+            cycles: HashMap::new(),
+            at: t0,
+            seen: 0,
+        };
+        // 0.5 s of gfx in 1 s = 50 %; 1.6 s of video over 2 engines = 80 %.
+        let info = parse_fdinfo(
+            "drm-client-id: 1\ndrm-engine-gfx: 500000000 ns\n\
+             drm-engine-capacity-video: 2\ndrm-engine-video: 1600000000 ns\n",
+        );
+        let pct = info.util_since(&prev, t0 + Duration::from_secs(1)).unwrap();
+        assert!((pct - 80.0).abs() < 0.01, "{pct}");
+    }
+
+    #[test]
+    fn xe_cycles_util() {
+        let prev = ClientPrev {
+            engines: HashMap::new(),
+            cycles: [("rcs".to_string(), (100u64, 1000u64))].into(),
+            at: Instant::now(),
+            seen: 0,
+        };
+        let info = parse_fdinfo(
+            "drm-client-id: 3\ndrm-cycles-rcs: 350\ndrm-total-cycles-rcs: 2000\n\
+             drm-cycles-bcs: 1\n",
+        );
+        assert_eq!(info.cycles_with_totals().len(), 1);
+        let pct = info.util_since(&prev, Instant::now()).unwrap();
+        assert!((pct - 25.0).abs() < 0.01, "{pct}");
+    }
+
+    #[test]
+    fn card_nodes() {
+        assert!(is_card_node("card0"));
+        assert!(is_card_node("card12"));
+        assert!(!is_card_node("card1-Virtual-1"));
+        assert!(!is_card_node("renderD128"));
+        assert!(!is_card_node("card"));
+        assert_eq!(parse_hex_u16("0x73bf\n"), Some(0x73bf));
+    }
+
+    /// Fake DRM sysfs with an AMD card, its render node and a connector.
+    #[test]
+    fn discovers_fake_amd_card() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("flanager-drm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dev = root.join("devices/0000:03:00.0");
+        let drv = root.join("drivers/amdgpu");
+        fs::create_dir_all(dev.join("hwmon/hwmon5")).unwrap();
+        fs::create_dir_all(&drv).unwrap();
+        symlink(&drv, dev.join("driver")).unwrap();
+        for (f, v) in [
+            ("vendor", "0x1002"),
+            ("device", "0x73bf"),
+            ("gpu_busy_percent", "37"),
+            ("mem_info_vram_used", "1073741824"),
+            ("mem_info_vram_total", "17163091968"),
+            ("hwmon/hwmon5/temp1_label", "edge"),
+            ("hwmon/hwmon5/temp1_input", "52000"),
+            ("hwmon/hwmon5/power1_average", "45000000"),
+        ] {
+            fs::write(dev.join(f), v).unwrap();
+        }
+        let drm = root.join("drm");
+        for node in ["card0", "renderD128", "card0-DP-1"] {
+            fs::create_dir_all(drm.join(node)).unwrap();
+            symlink(&dev, drm.join(node).join("device")).unwrap();
+        }
+
+        let mut g = DrmGpus::discover_at(&drm);
+        assert_eq!(g.names(false), ["AMD GPU 0x73bf"]);
+        assert_eq!(g.nodes.get("renderD128"), Some(&0));
+        assert!(g.fd.is_some());
+        // Capacity is known from discovery, usage after the first sample.
+        assert_eq!(
+            g.summary_vram(false).collect::<Vec<_>>(),
+            [(None, Some(17163091968))]
+        );
+        assert_eq!(g.sample_util(), Some(37.0));
+        assert_eq!(
+            g.summary_vram(true).collect::<Vec<_>>(),
+            [(Some(1 << 30), Some(17163091968))]
+        );
+        let mut gpus = Vec::new();
+        g.detail(&mut gpus, &mut [], false);
+        assert_eq!(gpus.len(), 1);
+        let s = &gpus[0];
+        assert_eq!(s.util_pct, Some(37.0));
+        assert_eq!(s.vram_used_bytes, Some(1 << 30));
+        assert_eq!(s.temp_c, Some(52.0));
+        assert_eq!(s.power_watts, Some(45.0));
+        // No processes and full visibility: everything is unattributed.
+        assert_eq!(s.unattributed_util_pct, Some(37.0));
+        assert_eq!(s.unattributed_vram_bytes, Some(1 << 30));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

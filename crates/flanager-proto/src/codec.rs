@@ -1,0 +1,462 @@
+//! Frame codec.
+//!
+//! ```text
+//! +-------------------+-------------------+---------------------------+
+//! | length: u32 (LE)  | flags: u8         | payload: [u8; length - 1] |
+//! +-------------------+-------------------+---------------------------+
+//! ```
+//!
+//! `length` counts the flags byte plus the payload. Bit 0 of `flags` marks a
+//! zstd-compressed payload. Frames longer than [`MAX_FRAME_LEN`] are rejected.
+
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::msg::{ClientMsg, ServerMsg};
+
+/// Maximum frame size (flags + payload): 4 MiB.
+pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
+/// Payloads larger than this are compressed when the message type allows it.
+pub const COMPRESS_THRESHOLD: usize = 1024;
+/// Upper bound on a decompressed payload, to stop decompression bombs.
+pub const MAX_DECOMPRESSED_LEN: usize = 64 * 1024 * 1024;
+
+pub const FLAG_ZSTD: u8 = 0x01;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CodecError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("frame length {0} exceeds the limit")]
+    FrameTooLarge(u64),
+    #[error("empty frame")]
+    EmptyFrame,
+    #[error("unknown frame flags {0:#04x}")]
+    UnknownFlags(u8),
+    #[error("decompression failed: {0}")]
+    Decompress(std::io::Error),
+    #[error("serialization failed: {0}")]
+    Serde(#[from] postcard::Error),
+    #[error("connection closed")]
+    Closed,
+}
+
+impl CodecError {
+    /// True for a clean or abrupt end of stream rather than a protocol fault.
+    pub fn is_disconnect(&self) -> bool {
+        match self {
+            CodecError::Closed => true,
+            CodecError::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// Build a complete frame (header + payload) from already-serialized bytes.
+pub fn frame_bytes(payload: &[u8], allow_compress: bool) -> Result<Vec<u8>, CodecError> {
+    // The receiver refuses to inflate more than this; do not send it.
+    if payload.len() > MAX_DECOMPRESSED_LEN {
+        return Err(CodecError::FrameTooLarge(payload.len() as u64));
+    }
+    let (flags, body): (u8, std::borrow::Cow<'_, [u8]>) =
+        if allow_compress && payload.len() > COMPRESS_THRESHOLD {
+            let compressed = zstd::bulk::compress(payload, 3).map_err(CodecError::Io)?;
+            if compressed.len() < payload.len() {
+                (FLAG_ZSTD, compressed.into())
+            } else {
+                (0, payload.into())
+            }
+        } else {
+            (0, payload.into())
+        };
+    let len = body.len() as u64 + 1;
+    if len > MAX_FRAME_LEN as u64 {
+        return Err(CodecError::FrameTooLarge(len));
+    }
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.push(flags);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn encode<T: Serialize>(msg: &T, allow_compress: bool) -> Result<Vec<u8>, CodecError> {
+    let payload = postcard::to_stdvec(msg)?;
+    frame_bytes(&payload, allow_compress)
+}
+
+// Protocol 2 uses one postcard per frame. Legacy readers deserialize the
+// leading message and ignore trailing bytes. Keep the original detail
+// layout intact and only attach the tagged extension on supported hosts.
+const RYZEN_V1: &[u8] = b"RZ01";
+const PAWNIO_V1: &[u8] = b"PIO1";
+const LINUX_CPU_V1: &[u8] = b"LC01";
+const SENSOR_IDS: &[u8] = b"RS01";
+
+pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
+    let mut bytes = postcard::to_stdvec(msg)?;
+    if let ServerMsg::Detail(d) = msg
+        && let Some(data) = &d.ryzen
+    {
+        bytes.extend_from_slice(RYZEN_V1);
+        bytes.extend(postcard::to_stdvec(data)?);
+        if let Some(extra) = &d.pawnio {
+            bytes.extend_from_slice(PAWNIO_V1);
+            bytes.extend(postcard::to_stdvec(extra)?);
+        }
+    }
+    if let ServerMsg::Detail(d) = msg
+        && let Some(data) = &d.linux_cpu
+    {
+        bytes.extend_from_slice(LINUX_CPU_V1);
+        bytes.extend(postcard::to_stdvec(data)?);
+    }
+    let samples = match msg {
+        ServerMsg::Detail(d) => std::slice::from_ref(&d.summary),
+        ServerMsg::Summary(s) => std::slice::from_ref(s),
+        ServerMsg::History { samples } => samples.as_slice(),
+        _ => &[],
+    };
+    if samples.iter().any(|s| s.ryzen_sample_id.is_some()) {
+        bytes.extend_from_slice(SENSOR_IDS);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.ryzen_sample_id.unwrap_or(0).to_le_bytes());
+        }
+    }
+    frame_bytes(&bytes, msg.compressible())
+}
+
+pub fn encode_client(msg: &ClientMsg) -> Result<Vec<u8>, CodecError> {
+    encode(msg, false)
+}
+
+/// Decode a payload (without the 5-byte header) given its flags.
+pub fn decode_payload<T: DeserializeOwned>(flags: u8, payload: &[u8]) -> Result<T, CodecError> {
+    Ok(postcard::from_bytes(&unpack(flags, payload)?)?)
+}
+
+fn unpack(flags: u8, payload: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, CodecError> {
+    if flags & !FLAG_ZSTD != 0 {
+        return Err(CodecError::UnknownFlags(flags));
+    }
+    if flags & FLAG_ZSTD != 0 {
+        Ok(decompress_limited(payload)?.into())
+    } else {
+        Ok(payload.into())
+    }
+}
+
+pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, CodecError> {
+    let (flags, payload) = read_frame(r).await?;
+    let raw = unpack(flags, &payload)?;
+    let (mut msg, mut tail) = postcard::take_from_bytes::<ServerMsg>(&raw)?;
+    if let ServerMsg::Detail(d) = &mut msg
+        && let Some(bytes) = tail.strip_prefix(RYZEN_V1)
+    {
+        let (stats, rest) = postcard::take_from_bytes(bytes)?;
+        d.ryzen = Some(stats);
+        tail = rest;
+        if let Some(extra) = tail.strip_prefix(PAWNIO_V1) {
+            let (stats, rest) = postcard::take_from_bytes(extra)?;
+            d.pawnio = Some(stats);
+            tail = rest;
+        }
+    }
+    if let ServerMsg::Detail(d) = &mut msg
+        && let Some(bytes) = tail.strip_prefix(LINUX_CPU_V1)
+    {
+        let (stats, rest) = postcard::take_from_bytes(bytes)?;
+        d.linux_cpu = Some(stats);
+        tail = rest;
+    }
+    if let Some(ids) = tail.strip_prefix(SENSOR_IDS) {
+        let samples = match &mut msg {
+            ServerMsg::Detail(d) => std::slice::from_mut(&mut d.summary),
+            ServerMsg::Summary(s) => std::slice::from_mut(s),
+            ServerMsg::History { samples } => samples.as_mut_slice(),
+            _ => &mut [],
+        };
+        // One fixed-width ID per base sample. Never allocate from a second,
+        // peer-controlled count. Zero denotes a legacy or unavailable sensor.
+        let (ids, _) = ids.as_chunks::<8>();
+        if ids.len() < samples.len() {
+            return Err(postcard::Error::DeserializeUnexpectedEnd.into());
+        }
+        for (sample, bytes) in samples.iter_mut().zip(ids) {
+            let id = u64::from_le_bytes(*bytes);
+            sample.ryzen_sample_id = (id != 0).then_some(id);
+        }
+    }
+    Ok(msg)
+}
+
+fn decompress_limited(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
+    use std::io::Read;
+    let mut decoder = zstd::stream::read::Decoder::new(payload).map_err(CodecError::Decompress)?;
+    let mut out = Vec::new();
+    let mut limited = (&mut decoder).take(MAX_DECOMPRESSED_LEN as u64 + 1);
+    limited
+        .read_to_end(&mut out)
+        .map_err(CodecError::Decompress)?;
+    if out.len() > MAX_DECOMPRESSED_LEN {
+        return Err(CodecError::Decompress(std::io::Error::other(
+            "decompressed payload exceeds limit",
+        )));
+    }
+    Ok(out)
+}
+
+/// Read one frame; returns `(flags, payload)`.
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>), CodecError> {
+    read_frame_max(r, MAX_FRAME_LEN).await
+}
+
+/// [`read_frame`] with a lower length limit, for peers whose messages are
+/// known to be small (the agent reading client messages).
+pub async fn read_frame_max<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: u32,
+) -> Result<(u8, Vec<u8>), CodecError> {
+    let mut header = [0u8; 4];
+    match r.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(CodecError::Closed),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_le_bytes(header);
+    if len == 0 {
+        return Err(CodecError::EmptyFrame);
+    }
+    if len > max_len.min(MAX_FRAME_LEN) {
+        return Err(CodecError::FrameTooLarge(len as u64));
+    }
+    let mut flags = [0u8; 1];
+    r.read_exact(&mut flags).await?;
+    let mut payload = vec![0u8; (len - 1) as usize];
+    r.read_exact(&mut payload).await?;
+    Ok((flags[0], payload))
+}
+
+pub async fn read_msg<T: DeserializeOwned, R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<T, CodecError> {
+    let (flags, payload) = read_frame(r).await?;
+    decode_payload(flags, &payload)
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), CodecError> {
+    w.write_all(frame).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn write_server<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &ServerMsg,
+) -> Result<(), CodecError> {
+    let frame = encode_server(msg)?;
+    write_frame(w, &frame).await
+}
+
+pub async fn write_client<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &ClientMsg,
+) -> Result<(), CodecError> {
+    let frame = encode_client(msg)?;
+    write_frame(w, &frame).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::*;
+
+    #[tokio::test]
+    async fn ryzen_detail_is_compatible_in_both_directions() {
+        for count in [0, 100] {
+            let legacy = ServerMsg::Detail(sample_detail(count));
+            let original = encode_server(&legacy).unwrap();
+            assert_eq!(read_server(&mut original.as_slice()).await.unwrap(), legacy);
+            let mut d = sample_detail(count);
+            d.ryzen = Some(Box::new(RyzenStats {
+                peak_mhz: Some(4400.0),
+                ..Default::default()
+            }));
+            let ryzen_only = ServerMsg::Detail(d.clone());
+            let frame = encode_server(&ryzen_only).unwrap();
+            assert_eq!(
+                read_server(&mut frame.as_slice()).await.unwrap(),
+                ryzen_only
+            );
+            d.summary.ryzen_sample_id = Some(42);
+            d.pawnio = Some(Box::new(PawnIoStats {
+                package_watts: Some(33.5),
+                core_watts: vec![None, Some(2.4)],
+                core_voltage: Some(1.2),
+            }));
+            let extended = ServerMsg::Detail(d);
+            let frame = encode_server(&extended).unwrap();
+            assert_eq!(
+                decode_payload::<ServerMsg>(frame[4], &frame[5..]).unwrap(),
+                legacy
+            );
+            // 0.5 decodes only the first extension.
+            let raw = unpack(frame[4], &frame[5..]).unwrap();
+            let (_, tail) = postcard::take_from_bytes::<ServerMsg>(&raw).unwrap();
+            let old: RyzenStats =
+                postcard::from_bytes(tail.strip_prefix(RYZEN_V1).unwrap()).unwrap();
+            assert_eq!(old.peak_mhz, Some(4400.0));
+            assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), extended);
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_cpu_preserves_legacy_detail() {
+        let mut d = sample_detail(100);
+        let old = ServerMsg::Detail(d.clone());
+        d.linux_cpu = Some(Box::new(LinuxCpu {
+            package_watts: Some(34.5),
+            ..Default::default()
+        }));
+        let msg = ServerMsg::Detail(d);
+        let frame = encode_server(&msg).unwrap();
+        assert_eq!(
+            decode_payload::<ServerMsg>(frame[4], &frame[5..]).unwrap(),
+            old
+        );
+        assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
+    }
+
+    #[tokio::test]
+    async fn sensor_ids_survive_summary_and_compressed_history() {
+        let s = HostSummary {
+            ryzen_sample_id: Some(19),
+            ..Default::default()
+        };
+        let mut samples = vec![s.clone(); 100];
+        samples[0].ryzen_sample_id = None;
+        for msg in [ServerMsg::Summary(s), ServerMsg::History { samples }] {
+            let frame = encode_server(&msg).unwrap();
+            assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
+        }
+    }
+
+    fn sample_detail(processes: usize) -> HostDetail {
+        HostDetail {
+            summary: HostSummary {
+                timestamp_unix_ms: 1,
+                cpu_total_pct: 12.5,
+                gpu_max_pct: None,
+                gpu_vram_used_bytes: Some(3 << 30),
+                gpu_vram_total_bytes: Some(12 << 30),
+                ..Default::default()
+            },
+            cpu_per_core_pct: vec![1.0; 16],
+            processes: (0..processes)
+                .map(|i| ProcessRow {
+                    pid: i as u32,
+                    ppid: Some(1),
+                    start_time_unix: 1_700_000_000,
+                    name: format!("proc{i}"),
+                    context: ProcessContext::Docker {
+                        container_id: "0123456789ab".into(),
+                        container_name: Some("ml".into()),
+                    },
+                    user: None,
+                    state: ProcState::Sleeping,
+                    cpu_pct: 0.5,
+                    gpu_pct: None,
+                    gpu_vram_bytes: None,
+                    mem_rss_bytes: 4096,
+                    disk_read_bps: None,
+                    disk_write_bps: Some(0),
+                    threads: Some(4),
+                    cmdline: "/usr/bin/proc --flag".into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn roundtrip_small_uncompressed() {
+        let msg = ServerMsg::Pong(42);
+        let frame = encode_server(&msg).unwrap();
+        assert_eq!(frame[4], 0, "small frames are not compressed");
+        let mut cur = std::io::Cursor::new(frame);
+        let back: ServerMsg = read_msg(&mut cur).await.unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_detail_compressed() {
+        let msg = ServerMsg::Detail(sample_detail(500));
+        let frame = encode_server(&msg).unwrap();
+        assert_eq!(frame[4], FLAG_ZSTD);
+        let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(len + 4, frame.len());
+        let mut cur = std::io::Cursor::new(frame);
+        let back: ServerMsg = read_msg(&mut cur).await.unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[tokio::test]
+    async fn summary_is_never_compressed() {
+        let msg = ServerMsg::Summary(HostSummary::default());
+        assert!(!msg.compressible());
+        let frame = encode_server(&msg).unwrap();
+        assert_eq!(frame[4], 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_frame() {
+        let mut bytes = (MAX_FRAME_LEN + 1).to_le_bytes().to_vec();
+        bytes.push(0);
+        let mut cur = std::io::Cursor::new(bytes);
+        let err = read_msg::<ServerMsg, _>(&mut cur).await.unwrap_err();
+        assert!(matches!(err, CodecError::FrameTooLarge(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_flags() {
+        let mut frame = encode_client(&ClientMsg::Ping(1)).unwrap();
+        frame[4] = 0x80;
+        let mut cur = std::io::Cursor::new(frame);
+        let err = read_msg::<ClientMsg, _>(&mut cur).await.unwrap_err();
+        assert!(matches!(err, CodecError::UnknownFlags(0x80)));
+    }
+
+    #[tokio::test]
+    async fn eof_is_disconnect() {
+        let mut cur = std::io::Cursor::new(Vec::<u8>::new());
+        let err = read_msg::<ClientMsg, _>(&mut cur).await.unwrap_err();
+        assert!(err.is_disconnect());
+    }
+
+    #[test]
+    fn badge_text() {
+        assert_eq!(ProcessContext::Host.badge(), "host");
+        assert_eq!(
+            ProcessContext::Docker {
+                container_id: "abc".into(),
+                container_name: Some("ml-gpu".into())
+            }
+            .badge(),
+            "docker:ml-gpu"
+        );
+        assert_eq!(
+            ProcessContext::Wsl {
+                distro: Some("Debian".into())
+            }
+            .badge(),
+            "wsl:Debian"
+        );
+        assert_eq!(ProcessContext::Vm { name: None }.badge(), "vm");
+    }
+}

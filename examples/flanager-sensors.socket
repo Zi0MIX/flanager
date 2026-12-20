@@ -1,0 +1,11 @@
+[Unit]
+Description=Local Flanager CPU power readings
+
+[Socket]
+ListenStream=/run/flanager-sensors.sock
+SocketMode=0660
+SocketGroup=flanager-sensors
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,138 @@
+name: release
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BUILD_NAME: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
+jobs:
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - run: cargo +1.90.0 check --locked --workspace --all-targets
+      - name: Require the release tag to match the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "flanager-cli") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Expected v$version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p flanager-cli --no-default-features --locked
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [test, minimum-rust]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup default stable
+      # .cargo/config.toml links the C runtime statically.
+      - name: Build flanager
+        run: cargo build --release --locked -p flanager-cli
+      - name: Stage flanager
+        shell: bash
+        run: mkdir -p dist && cp target/release/flanager.exe "dist/flanager-${BUILD_NAME}-windows-x86_64.exe"
+      - name: Build flanager-agent (headless)
+        run: cargo build --release --locked -p flanager-cli --no-default-features
+      - name: Stage flanager-agent
+        shell: bash
+        run: cp target/release/flanager.exe "dist/flanager-agent-${BUILD_NAME}-windows-x86_64.exe"
+      - name: Smoke test staged desktop and headless binaries
+        shell: bash
+        run: |
+          for binary in dist/flanager-*; do
+            "$binary" --version
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [test, minimum-rust]
+    runs-on: ubuntu-latest
+    env:
+      # glibc baseline; NVML is loaded at runtime, so a static musl build is
+      # not an option.
+      TARGET: x86_64-unknown-linux-gnu.2.28
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup default stable
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install zig and cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/python" -m pip install ziglang==0.13.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version 0.25.1
+      - name: Build flanager
+        run: cargo zigbuild --release --locked -p flanager-cli --target "$TARGET"
+      - name: Stage flanager
+        run: mkdir -p dist && cp target/x86_64-unknown-linux-gnu/release/flanager "dist/flanager-${BUILD_NAME}-linux-x86_64"
+      - name: Build flanager-agent (headless)
+        run: cargo zigbuild --release --locked -p flanager-cli --no-default-features --target "$TARGET"
+      - name: Stage flanager-agent
+        run: cp target/x86_64-unknown-linux-gnu/release/flanager "dist/flanager-agent-${BUILD_NAME}-linux-x86_64"
+      - name: Check size budget (agent < 15 MB)
+        run: |
+          size=$(stat -c %s "dist/flanager-agent-${BUILD_NAME}-linux-x86_64")
+          echo "flanager-agent: $size bytes"
+          test "$size" -lt 15000000
+      - name: Smoke test staged desktop and headless binaries
+        shell: bash
+        run: |
+          for binary in dist/flanager-*; do
+            "$binary" --version
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux
+          path: dist/*
+
+  publish:
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*
+          generate_release_notes: true

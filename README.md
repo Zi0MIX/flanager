@@ -1,2 +1,118 @@
 # flanager
-A lightweight task manager to keep your agents fleed under control.
+
+A native, single-window task manager for a small fleet of Windows and Linux
+machines.
+
+## What flanager is
+
+- **Live fleet overview and per-host detail** in one native desktop window:
+  CPU, memory, GPU, GPU memory, disks, mounts, network, Docker containers, and
+  processes.
+- **Context-aware process inspection**: tags processes as `host`,
+  `docker:<name>`, `wsl`, or `vm`; surfaces GPU load not accounted for by host
+  processes (such as WSL2 or VM CUDA jobs) as *unattributed*; and runs
+  on-demand blocker inspection (**Find blockers**) to show wait chains, open
+  handles, file locks, tracers, and pidfds.
+- **Authenticated peer-to-peer monitoring**: mutually authenticated TLS 1.3
+  between viewers and small per-host agents, with LAN-first / Tailscale-second
+  endpoint failover and opt-in remote process termination (`allow_actions`).
+- **Optional CPU hardware telemetry**: Linux hwmon/powercap (with an optional
+  socket-activated helper for restricted RAPL counters) and Windows x64 AMD
+  Ryzen telemetry through user-installed PawnIO.
+
+## What flanager is not
+
+- **Not a time-series or alerting stack**: history lives in an in-memory ring
+  buffer per agent (default 30 minutes, configurable from 60 s to 24 h). There
+  is no database, Prometheus exporter, or external alerting.
+- **Not a remote shell or orchestrator**: flanager observes hosts and
+  optionally terminates processes. It does not execute arbitrary commands or
+  manage deployments.
+- **Not multi-tenant**: all agents and viewers share one fleet CA. Any desktop
+  with a valid client certificate can inspect every agent that trusts that CA
+  (including process command lines) and terminate processes where
+  `allow_actions = true`.
+- **Not a driver installer**: flanager never installs kernel drivers or loads
+  kernel modules. Windows Ryzen sensors require you to install PawnIO
+  separately.
+- **Not a system-tray daemon**: minimizing to the tray is not implemented.
+  Minimizing the window slows redraws to save power.
+
+## Binaries
+
+| Binary | Contents | Use on |
+|---|---|---|
+| `flanager` | Desktop UI and agent in one executable | Workstations |
+| `flanager-agent` | Headless agent without UI or graphics libraries | Servers, VMs, WSL2 distros |
+
+Release binaries target Windows x64 (statically linked CRT, no VC++ runtime
+needed) and Linux x86_64 (glibc 2.28 or newer).
+
+## Installation and setup
+
+Read [INSTALL.md](INSTALL.md)—or hand it directly to your AI agent—for
+step-by-step instructions covering PKI generation, Linux and Windows service
+installation, multi-user desktops, WSL2/VM guests, optional CPU sensors,
+upgrades, and verification.
+
+Configuration templates live in [`examples/`](examples/):
+
+- [`examples/agent.toml`](examples/agent.toml): agent settings (`allow_actions`,
+  `full_process_visibility`, `docker_endpoint`, ring buffer length).
+- [`examples/flanager.toml`](examples/flanager.toml): desktop UI settings,
+  client TLS paths, host list, and `linked_guests`.
+- [`examples/flanager-sensors.socket`](examples/flanager-sensors.socket) and
+  [`examples/flanager-sensors.service`](examples/flanager-sensors.service):
+  optional Linux systemd units for restricted RAPL powercap counters.
+
+## Using the desktop app
+
+- **Hosts & Fleet**: the sidebar shows CPU, RAM, GPU, and GPU memory for every
+  host; widen it for network, disk, and uptime. Press `F1` to open the sortable
+  Fleet table. Guest agents tagged `wsl`, `vm`, or `docker` nest under their
+  parent when listed in `linked_guests` (or automatically under the local host
+  when their first endpoint is loopback).
+- **Attention bar**: counts live, stale, and offline hosts and flags RAM >= 90%
+  (97% critical), GPU memory >= 90% for 30 s, or stopped data streams.
+- **Overview**: plots CPU, RAM, GPU, GPU memory, network, and disk on one time
+  axis (1 min, 5 min, or full history) beside top processes, fullest mounts, and
+  per-core CPU.
+- **Processes**: hold `Ctrl` or click **Freeze** to pause table updates while
+  sorting, filtering, or inspecting. Right-click or select a row for **Find
+  blockers** (read-only) or **Terminate** / **Force kill** (requires
+  `allow_actions = true` on remote agents).
+- **Hardware**: **Hardware > Network** blurs IP addresses until clicked for the
+  current visit. **Hardware > CPU** displays Linux topology/clocks/hwmon/powercap
+  or Windows Ryzen PawnIO telemetry when available.
+- **Shortcuts**: `/` search, `Space` pause selected host, `Up`/`Down` switch
+  hosts, `Esc` close details, `F1` fleet table, `?` shortcut help.
+- **Adaptive redraw**: redraws only when data arrives or you interact (capped
+  by `max_fps`, default 60). Under sustained local CPU load (>= 90% for 3 s),
+  background updates slow to 1 s until load drops below 80% for 5 s.
+
+## Known limitations
+
+- Windows CPU temperature and power require PawnIO and a supported desktop AMD
+  Ryzen CPU (Summit Ridge 17h/01h or Vermeer 19h/21h).
+- WSL2 workloads appear on the Windows host as `vmmemWSL`, with their GPU load
+  marked *unattributed*. Run `flanager-agent` inside the distro to see guest
+  processes.
+- AMD GPUs and Intel GPUs on Linux have not been tested on real hardware.
+  NVIDIA (NVML, Windows) and Intel on Windows (PDH) have.
+- System-tray minimization is not implemented.
+
+## Building and development
+
+Requires Rust 1.90 or newer:
+
+```sh
+cargo build --release -p flanager-cli                         # flanager
+cargo build --release -p flanager-cli --no-default-features   # headless (rename to flanager-agent)
+```
+
+See [AGENTS.md](AGENTS.md) for the workspace layout, CI checks, cross-compiling
+Linux releases with `cargo-zigbuild`, and architecture invariants.
+
+## License
+
+AGPL-3.0-only. See [LICENSE](LICENSE).
