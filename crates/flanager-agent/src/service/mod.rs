@@ -101,6 +101,75 @@ pub fn uninstall(dry_run: bool) -> Result<(), ServiceError> {
     }
 }
 
+/// Called by the package after it replaced the program. A registered service
+/// must come back up, or the package installation fails and is rolled back.
+/// On a machine that was never set up, a missing or unfinished configuration
+/// is normal and only explained. An upgrade never registers a service that
+/// was not there: someone removed it, or never wanted it.
+pub fn install_packaged(opts: &InstallOptions, upgrade: bool) -> Result<(), ServiceError> {
+    if registered()? {
+        return install(opts);
+    }
+    if upgrade {
+        println!("flanager agent updated. Its service is not registered and was left that way.");
+        return Ok(());
+    }
+    if !opts.config.exists() {
+        println!(
+            "flanager agent installed. Create {} and its certificates, then run `flanager-agent agent install`.",
+            opts.config.display()
+        );
+        return Ok(());
+    }
+    if let Err(e) = install(opts) {
+        println!(
+            "flanager agent installed, but its service was not started: {e}. Fix this, then run `flanager-agent agent install`."
+        );
+    }
+    Ok(())
+}
+
+/// Called by the package before it is removed (not when it is upgraded).
+pub fn uninstall_packaged() -> Result<(), ServiceError> {
+    if registered()? {
+        uninstall(false)?;
+    }
+    flanager_update::apply::cleanup(flanager_update::Component::Agent);
+    Ok(())
+}
+
+/// The configuration file the registered service uses, so that an upgrade
+/// does not switch it to another one.
+pub fn registered_config() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        systemd::registered_config()
+    }
+    #[cfg(windows)]
+    {
+        windows::registered_config()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+fn registered() -> Result<bool, ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(systemd::registered())
+    }
+    #[cfg(windows)]
+    {
+        windows::registered()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Err(ServiceError::Unsupported)
+    }
+}
+
 /// Run an external command, failing with its stderr on a non-zero exit.
 #[allow(dead_code)]
 pub(crate) fn run_cmd(program: &str, args: &[&str]) -> Result<String, ServiceError> {

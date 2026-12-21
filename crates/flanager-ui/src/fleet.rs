@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use flanager_proto::SubscriptionMode;
 use flanager_proto::config::{ClientConfig, HostEntry};
+use flanager_update::push::AgentAddress;
 
 use crate::model::{ConnState, HostCommand, HostHandle, HostState};
 use crate::net::RemoteTask;
@@ -286,6 +287,26 @@ impl Fleet {
                 false
             }
         }
+    }
+
+    pub fn runtime(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
+    }
+
+    /// For a separate connection to one agent, next to the monitoring one.
+    pub fn agent_address(&self, id: &str) -> Result<AgentAddress, String> {
+        let i = self.find(id).ok_or("The host is no longer configured")?;
+        let endpoints = self.hosts[i].state.read().entry.endpoints.clone();
+        Ok(AgentAddress {
+            host_id: id.to_owned(),
+            endpoints,
+            tls: tls_for(&self.config)?,
+            client_name: format!(
+                "flanager-update/{} on {}",
+                env!("CARGO_PKG_VERSION"),
+                self.local_hostname
+            ),
+        })
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {

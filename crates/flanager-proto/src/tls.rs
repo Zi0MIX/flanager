@@ -37,7 +37,7 @@ pub struct TlsPaths {
 
 // The ring backend keeps builds free of cmake/NASM.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

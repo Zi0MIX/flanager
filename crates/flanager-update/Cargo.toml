@@ -1,0 +1,49 @@
+[package]
+name = "flanager-update"
+description = "Signed releases for flanager: verification, download, privileged installation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# HTTPS client for viewers. Agents never download: a viewer sends them the
+# package, so the headless build has no outbound HTTP stack.
+fetch = ["dep:ureq", "dep:tokio"]
+# The signing tool used by CI, `flanager-release`.
+release-tool = ["dep:clap"]
+
+[[bin]]
+name = "flanager-release"
+required-features = ["release-tool"]
+
+[dependencies]
+flanager-proto.workspace = true
+ring.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+# The ring provider is passed in, which keeps builds free of cmake and NASM.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+flanager-collect.workspace = true
+windows-service = "0.8"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

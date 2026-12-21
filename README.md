@@ -16,6 +16,9 @@ machines.
 - **Authenticated peer-to-peer monitoring**: mutually authenticated TLS 1.3
   between viewers and small per-host agents, with LAN-first / Tailscale-second
   endpoint failover and opt-in remote process termination (`allow_actions`).
+- **Signed updates**: the desktop app updates itself and, where an agent allows
+  it, the agents it monitors. Releases are accepted only with the project's
+  signature, whatever server they come from.
 - **Optional CPU hardware telemetry**: Linux hwmon/powercap (with an optional
   socket-activated helper for restricted RAPL counters) and Windows x64 AMD
   Ryzen telemetry through user-installed PawnIO.
@@ -27,7 +30,7 @@ machines.
   is no database, Prometheus exporter, or external alerting.
 - **Not a remote shell or orchestrator**: flanager observes hosts and
   optionally terminates processes. It does not execute arbitrary commands or
-  manage deployments.
+  deploy anything other than its own signed releases.
 - **Not multi-tenant**: all agents and viewers share one fleet CA. Any desktop
   with a valid client certificate can inspect every agent that trusts that CA
   (including process command lines) and terminate processes where
@@ -46,19 +49,21 @@ machines.
 | `flanager-agent` | Headless agent without UI or graphics libraries | Servers, VMs, WSL2 distros |
 
 Release binaries target Windows x64 (statically linked CRT, no VC++ runtime
-needed) and Linux x86_64 (glibc 2.28 or newer).
+needed) and Linux x86_64 (glibc 2.28 or newer). Each is available as an
+installer (MSI, deb, rpm), which is what updates need, and as a plain binary.
 
 ## Installation and setup
 
 Read [INSTALL.md](INSTALL.md)—or hand it directly to your AI agent—for
 step-by-step instructions covering PKI generation, Linux and Windows service
 installation, multi-user desktops, WSL2/VM guests, optional CPU sensors,
-upgrades, and verification.
+updates, and verification.
 
 Configuration templates live in [`examples/`](examples/):
 
 - [`examples/agent.toml`](examples/agent.toml): agent settings (`allow_actions`,
-  `full_process_visibility`, `docker_endpoint`, ring buffer length).
+  `full_process_visibility`, `allow_updates`, `docker_endpoint`, ring buffer
+  length).
 - [`examples/flanager.toml`](examples/flanager.toml): desktop UI settings,
   client TLS paths, host list, and `linked_guests`.
 - [`examples/flanager-sensors.socket`](examples/flanager-sensors.socket) and
@@ -84,6 +89,8 @@ Configuration templates live in [`examples/`](examples/):
 - **Hardware**: **Hardware > Network** blurs IP addresses until clicked for the
   current visit. **Hardware > CPU** displays Linux topology/clocks/hwmon/powercap
   or Windows Ryzen PawnIO telemetry when available.
+- **Updates**: the top bar shows when a newer release can be installed. The
+  dialog updates this computer and the agents, one agent at a time.
 - **Shortcuts**: `/` search, `Space` pause selected host, `Up`/`Down` switch
   hosts, `Esc` close details, `F1` fleet table, `?` shortcut help.
 - **Adaptive redraw**: redraws only when data arrives or you interact (capped

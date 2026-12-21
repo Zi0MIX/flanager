@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 flanager-proto.workspace = true
 flanager-collect.workspace = true
+flanager-update.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
@@ -33,6 +34,8 @@ windows = { version = "0.61", features = [
 libc.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
+serde_json.workspace = true
 sysinfo.workspace = true
 flanager-proto = { workspace = true, features = ["keygen"] }
 zstd.workspace = true

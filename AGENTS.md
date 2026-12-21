@@ -6,7 +6,7 @@ scope and non-goals, see [README.md](README.md).
 
 ## Workspace layout
 
-Rust edition 2024, MSRV `1.90` (enforced in CI). Five workspace crates under
+Rust edition 2024, MSRV `1.90` (enforced in CI). Six workspace crates under
 `crates/`:
 
 - `crates/flanager-proto` — wire protocol (`PROTOCOL_VERSION = 2`), postcard +
@@ -23,14 +23,19 @@ Rust edition 2024, MSRV `1.90` (enforced in CI). Five workspace crates under
   (`fleet.rs`, `model.rs`, `net.rs`), views (`overview.rs`, `processes.rs`,
   `views.rs`, `views/ryzen.rs`), adaptive repaint (`repaint.rs`), and perf
   harness (`perf.rs`).
+- `crates/flanager-update` — signed release manifests (`manifest.rs`), release
+  sources (`fetch.rs`, feature `fetch`), viewer-to-agent push (`push.rs`), the
+  privileged install step (`apply.rs`), and the `flanager-release` signing
+  tool (feature `release-tool`).
 - `crates/flanager-cli` — binary entry point (`flanager` with default `gui`
   feature; headless `flanager-agent` with `--no-default-features`), `probe`,
-  and `import-fleet`.
+  `update`, and `import-fleet`.
 
 Other key files:
 - `.cargo/config.toml` — enables `+crt-static` on `x86_64-pc-windows-msvc`.
 - `.github/workflows/release.yml` — authoritative CI checks and release build
   steps.
+- `packaging/` — WiX sources for the MSIs, nfpm configuration for deb and rpm.
 - `examples/` — shipped config and systemd templates (validated by unit tests).
 
 ## Build, lint, and test
@@ -43,6 +48,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
 cargo test -p flanager-cli --no-default-features --locked
+cargo clippy -p flanager-update --all-features --all-targets --locked -- -D warnings
+cargo test -p flanager-update --all-features --locked
 ```
 
 Release binaries:
@@ -67,12 +74,49 @@ Constraints:
 - `--no-default-features` on `flanager-cli` must not pull in `flanager-ui` or
   any graphics crate.
 
+Packages (WiX 5.0.2 and nfpm 2.49.2, as in CI):
+
+```sh
+packaging/windows/build.ps1 -Version <v> -Desktop <exe> -Agent <exe> -Out dist
+sh packaging/linux/build.sh <v> <agent|desktop> <program> dist
+```
+
+## Releasing
+
+Every push to `main` is a release. CI tests it, builds the packages, signs
+`release.json` and publishes a GitHub release that installations then offer.
+Nothing else is needed, and there is no step to stop a bad build from going out,
+so keep unfinished work on another branch. Other branches and pull requests are
+only tested; a manual run of the workflow also builds the packages.
+
+- **Version**: CI takes the version in `Cargo.toml` if it is newer than every
+  release tag, otherwise the last release with the patch number raised. Edit it
+  only to raise the minor or major version, always as plain `x.y.z`.
+- **Signing key**: the Actions secret `FLANAGER_RELEASE_KEY`, read only by the
+  `sign` job. That job has no write access to the repository; `publish` has, but
+  never sees the key. Keep third-party actions pinned by commit, and do not use
+  the secret anywhere else.
+- **Trust**: whoever holds the key, controls the GitHub account or can push to
+  `main` can install software as root on every machine that allows updates.
+- **Key rotation**: `flanager-release keygen`, ship a release signed with the
+  old key that lists both in `TRUSTED_KEYS`, replace the secret, then drop the
+  old key. If the key leaked, releases cannot repair that: turn updates off and
+  install the version with the new key by hand.
+- **Testing without GitHub**: set `[updates] source` to a directory with a
+  release made by `flanager-release manifest` and `sign`.
+
 ## Architecture and security invariants
 
 - **Wire compatibility**: preserve `PROTOCOL_VERSION = 2` layout. Append
   optional data via codec extensions (see `PAWNIO_V1` in
   `crates/flanager-proto/src/codec.rs`) or gate new client requests behind
   `HostStaticInfo::supports_inspection()`.
+- **Update trust**: only a signature by `TRUSTED_KEYS` over the manifest makes a
+  package installable, and only for a newer version. The privileged step must
+  verify again from bytes it holds in memory, never trust the viewer, the
+  source, or a user-writable directory, and never take a path, URL or command
+  from the network. `allow_updates` defaults to `false`; agents have no HTTP
+  client. A failed update must leave the previous version running.
 - **Certificate roles**: agent certs are server-only; desktop certs require
   `--client`. Never weaken mTLS 1.3 or SAN/host-ID validation.
 - **Least privilege by default**: `allow_actions` and `full_process_visibility`
@@ -96,7 +140,7 @@ Constraints:
   `crates/flanager-ui/src/views/hardware_tests.rs`).
 - Useful UI env vars for local testing and profiling:
   - `FLANAGER_PERF=1` (log FPS/frame CPU every 10 s), `hover`, or `scroll`
-  - `FLANAGER_VIEW=overview|processes|hardware|containers|fleet[@<host-id>]`
+  - `FLANAGER_VIEW=overview|processes|hardware|containers|fleet|updates[@<host-id>]`
   - `WGPU_BACKEND=dx12|vulkan|gl`
 
 ## Repository hygiene

@@ -36,6 +36,7 @@ impl Collector for Fake {
             total_swap_bytes: 0,
             gpu_names: vec![],
             agent_version: "test".into(),
+            update: None,
         }
     }
 
@@ -843,4 +844,220 @@ fn oversized_history_keeps_the_newest_samples() {
         149_999,
         "newest kept"
     );
+}
+
+mod updates {
+    use super::*;
+    use ::ring::signature::{Ed25519KeyPair, KeyPair};
+    use flanager_agent::update::Receiver;
+    use flanager_proto::client::push_update;
+    use flanager_update::installed::{Installed, Layout, target};
+    use flanager_update::{Asset, Component, Manifest};
+    use parking_lot::Mutex;
+
+    struct Rig {
+        env: Env,
+        key: Ed25519KeyPair,
+        launched: Arc<Mutex<Vec<PathBuf>>>,
+        spool: PathBuf,
+    }
+
+    async fn rig(tag: &str, enabled: bool, packaged: bool) -> Rig {
+        let env = start(tag, false).await;
+        let doc = Ed25519KeyPair::generate_pkcs8(&::ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let spool = env.dir.join("spool");
+        let log = launched.clone();
+        env.shared.accept_updates(Receiver {
+            enabled,
+            installed: packaged.then(|| Installed {
+                format: "deb".into(),
+                version: "0.2.0".parse().unwrap(),
+            }),
+            keys: vec![flanager_update::hex(key.public_key().as_ref())],
+            spool: spool.clone(),
+            launch: Arc::new(move |p| {
+                log.lock().push(p.to_owned());
+                Ok(())
+            }),
+            layout: Layout {
+                bin: env.dir.clone(),
+                markers: env.dir.clone(),
+                work: env.dir.clone(),
+            },
+            busy: Arc::default(),
+        });
+        Rig {
+            env,
+            key,
+            launched,
+            spool,
+        }
+    }
+
+    fn release(key: &Ed25519KeyPair, version: &str, package: &[u8]) -> (Vec<u8>, String) {
+        let digest = ::ring::digest::digest(&::ring::digest::SHA256, package);
+        let m = Manifest::new(
+            version.parse().unwrap(),
+            1,
+            vec![Asset {
+                name: "agent.deb".into(),
+                component: Component::Agent,
+                target: target("deb"),
+                size: package.len() as u64,
+                sha256: flanager_update::hex(digest.as_ref()),
+            }],
+        );
+        let raw = serde_json::to_vec(&m).unwrap();
+        let sig = key.sign(&flanager_update::manifest::signed_bytes(&raw));
+        (raw, flanager_update::hex(sig.as_ref()))
+    }
+
+    async fn connect(env: &Env) -> flanager_proto::client::Connection {
+        let tls = client_config(&tls_paths(&env.dir, "client")).unwrap();
+        connect_one(&env.addr, "test-agent", tls, "t")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_genuine_newer_release_is_stored_and_launched_once() {
+        let r = rig("upd-ok", true, true).await;
+        // Several chunks, with a partial last one.
+        let package: Vec<u8> = (0..UPDATE_CHUNK * 2 + 77).map(|i| i as u8).collect();
+        let (raw, sig) = release(&r.key, "0.3.0", &package);
+        std::fs::create_dir_all(&r.spool).unwrap();
+        std::fs::write(r.spool.join("leftover"), "x").unwrap();
+        let mut conn = connect(&r.env).await;
+        let u = conn.host_info.update.clone().unwrap();
+        assert_eq!((u.target, u.blocked), (Some(target("deb")), None));
+        let mut seen = 0;
+        push_update(&mut conn, &raw, &sig, &package, |n| seen = n)
+            .await
+            .unwrap();
+        assert_eq!(seen, package.len() as u64);
+        assert_eq!(*r.launched.lock(), std::slice::from_ref(&r.spool));
+        assert_eq!(std::fs::read(r.spool.join("agent.deb")).unwrap(), package);
+        assert!(!r.spool.join("leftover").exists());
+        // The files stay untouched until the installer has reported.
+        let mut conn = connect(&r.env).await;
+        let e = push_update(&mut conn, &raw, &sig, &package, |_| {})
+            .await
+            .unwrap_err();
+        assert!(e.contains("already in progress"), "{e}");
+        let failed = r#"{"version":"0.3.0","ok":false,"message":"no","finished_unix":1}"#;
+        std::fs::write(r.env.dir.join("result.json"), failed).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut conn = connect(&r.env).await;
+        push_update(&mut conn, &raw, &sig, &package, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.launched.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn forged_old_or_altered_releases_never_launch() {
+        let r = rig("upd-bad", true, true).await;
+        let package = b"genuine package".to_vec();
+        let (raw, sig) = release(&r.key, "0.3.0", &package);
+        let doc = Ed25519KeyPair::generate_pkcs8(&::ring::rand::SystemRandom::new()).unwrap();
+        let stranger = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
+        let (_, forged) = release(&stranger, "0.3.0", &package);
+        let (old, old_sig) = release(&r.key, "0.2.0", &package);
+        for (m, s, p, want) in [
+            (&raw, &forged, &package, "not signed by a trusted"),
+            (&old, &old_sig, &package, "not newer"),
+            (&raw, &sig, &b"genuine packagE".to_vec(), "does not match"),
+            (&raw, &sig, &b"short".to_vec(), "different package"),
+        ] {
+            // The slot must be free again after every refusal.
+            let mut conn = connect(&r.env).await;
+            let e = push_update(&mut conn, m, s, p, |_| {}).await.unwrap_err();
+            assert!(e.contains(want), "{e}");
+        }
+        // More data than promised, sent by a client that ignores the size.
+        let mut conn = connect(&r.env).await;
+        conn.send(&ClientMsg::UpdateBegin {
+            manifest: raw.clone(),
+            signature: sig.clone(),
+        })
+        .await
+        .unwrap();
+        conn.send(&ClientMsg::UpdateChunk(vec![0; 1000]))
+            .await
+            .unwrap();
+        conn.send(&ClientMsg::UpdateFinish).await.unwrap();
+        recv_until(
+            &mut conn,
+            |m| matches!(m, ServerMsg::Update(Err(e)) if e.contains("larger")),
+        )
+        .await;
+        // A finish without a transfer is ignored and the session survives.
+        conn.send(&ClientMsg::Ping(5)).await.unwrap();
+        assert_eq!(
+            recv_until(&mut conn, |m| !matches!(m, ServerMsg::Summary(_))).await,
+            ServerMsg::Pong(5)
+        );
+        assert!(r.launched.lock().is_empty());
+        let mut conn = connect(&r.env).await;
+        push_update(&mut conn, &raw, &sig, &package, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.launched.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn updates_need_opt_in_and_a_package() {
+        for (tag, enabled, packaged, want) in [
+            ("upd-off", false, true, "allow_updates"),
+            ("upd-raw", true, false, "not installed from a package"),
+        ] {
+            let r = rig(tag, enabled, packaged).await;
+            let (raw, sig) = release(&r.key, "0.3.0", b"p");
+            let mut conn = connect(&r.env).await;
+            let blocked = conn.host_info.update.clone().unwrap().blocked.unwrap();
+            assert!(blocked.contains(want), "{blocked}");
+            // Also enforced against a client that asks anyway.
+            conn.send(&ClientMsg::UpdateBegin {
+                manifest: raw,
+                signature: sig,
+            })
+            .await
+            .unwrap();
+            recv_until(
+                &mut conn,
+                |m| matches!(m, ServerMsg::Update(Err(e)) if e.contains(want)),
+            )
+            .await;
+            assert!(!r.spool.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_transfer_at_a_time() {
+        let r = rig("upd-busy", true, true).await;
+        let (raw, sig) = release(&r.key, "0.3.0", b"package");
+        let mut first = connect(&r.env).await;
+        first
+            .send(&ClientMsg::UpdateBegin {
+                manifest: raw.clone(),
+                signature: sig.clone(),
+            })
+            .await
+            .unwrap();
+        recv_until(&mut first, |m| matches!(m, ServerMsg::Update(Ok(_)))).await;
+        let mut second = connect(&r.env).await;
+        let e = push_update(&mut second, &raw, &sig, b"package", |_| {})
+            .await
+            .unwrap_err();
+        assert!(e.contains("already in progress"), "{e}");
+        // An abandoned transfer frees the slot.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut third = connect(&r.env).await;
+        push_update(&mut third, &raw, &sig, b"package", |_| {})
+            .await
+            .unwrap();
+    }
 }

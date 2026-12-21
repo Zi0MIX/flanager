@@ -20,6 +20,7 @@ use crate::repaint::Repainter;
 use crate::sidebar;
 use crate::theme::{self, tokens};
 use crate::ufmt;
+use crate::updates::{Next, Updates};
 use crate::views::{self, ContainerCounts, HostRow};
 use crate::widgets::{Status, dim, mono_font, paint_status, segmented, severity_color, tab_strip};
 
@@ -182,12 +183,15 @@ pub struct FlanagerApp {
     focus_search: bool,
     focus_host_filter: bool,
     pending_kill: Option<KillRequest>,
+    updates: Updates,
     theme: Theme,
     banner: Option<String>,
     watches: HashMap<String, HostWatch>,
     pause_seq: u64,
     perf: crate::perf::Perf,
     last_frame: Option<Instant>,
+    /// Closing so that an update can finish.
+    restarting: bool,
 }
 
 impl FlanagerApp {
@@ -195,6 +199,7 @@ impl FlanagerApp {
         cc: &eframe::CreationContext<'_>,
         fleet_builder: impl FnOnce(Repainter) -> std::io::Result<Fleet>,
         banner: Option<String>,
+        config_path: Option<std::path::PathBuf>,
     ) -> std::io::Result<Self> {
         if let Some(rs) = &cc.wgpu_render_state {
             let i = rs.adapter.get_info();
@@ -215,12 +220,14 @@ impl FlanagerApp {
         let mut selected = fleet.hosts.first().map(|h| h.id.clone());
         let mut tab = Tab::Overview;
         let mut fleet_mode = false;
+        let mut updates = Updates::new(&fleet, repaint.clone(), config_path);
         if let Some((view, host)) = crate::perf::start_view() {
             match view.as_str() {
                 "processes" => tab = Tab::Processes,
                 "hardware" => tab = Tab::Hardware,
                 "containers" => tab = Tab::Containers,
                 "fleet" => fleet_mode = true,
+                "updates" => updates.open = true,
                 _ => {}
             }
             if let Some(h) = host.filter(|h| fleet.find(h).is_some()) {
@@ -248,12 +255,14 @@ impl FlanagerApp {
             focus_search: false,
             focus_host_filter: false,
             pending_kill: None,
+            updates,
             theme,
             banner,
             watches: HashMap::new(),
             pause_seq: 0,
             perf: crate::perf::Perf::from_env(),
             last_frame: None,
+            restarting: false,
         })
     }
 
@@ -282,7 +291,7 @@ impl FlanagerApp {
         if ctx.input(|i| i.key_pressed(Key::F1)) {
             self.fleet_mode = !self.fleet_mode;
         }
-        if ctx.wants_keyboard_input() || self.pending_kill.is_some() {
+        if ctx.wants_keyboard_input() || self.pending_kill.is_some() || self.updates.open {
             self.host_list_focus = false;
             return;
         }
@@ -495,6 +504,13 @@ impl FlanagerApp {
                         Theme::Light => Theme::Dark,
                     };
                     theme::apply(ui.ctx(), self.theme);
+                }
+                let update = match self.updates.available(&self.fleet) {
+                    Some(v) => RichText::new(format!("Update to {v}")).color(t.accent),
+                    None => RichText::new("Updates"),
+                };
+                if ui.button(update).clicked() {
+                    self.updates.open = true;
                 }
                 let resp = ui.button("?").on_hover_text("Keyboard shortcuts");
                 egui::Popup::menu(&resp).show(|ui| {
@@ -1252,6 +1268,7 @@ impl FlanagerApp {
 
         if self.fleet.poll_reload() {
             self.pending_kill = None;
+            self.updates.configure(&self.fleet.config.updates);
             self.paused = None;
             self.tags = self.fleet.config.all_tags();
             self.hardware.clear();
@@ -1413,6 +1430,14 @@ impl FlanagerApp {
             self.hardware.clear();
         }
         self.kill_dialog(ctx);
+        if self.updates.dialog(ctx, &self.fleet) == Next::Restart && !self.restarting {
+            self.restarting = true;
+            self.fleet.shutdown();
+            if let Err(e) = self.updates.restart() {
+                tracing::error!("{e}");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 

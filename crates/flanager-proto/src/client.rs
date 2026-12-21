@@ -11,7 +11,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::codec::{self, CodecError};
-use crate::msg::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
+use crate::msg::{ClientMsg, PROTOCOL_VERSION, ServerMsg, UPDATE_CHUNK, UpdateReply};
 use crate::tls;
 use crate::types::HostStaticInfo;
 
@@ -217,4 +217,83 @@ pub async fn connect_any(
         }
     }
     Err(last)
+}
+
+/// The agent answers a verified package within this time.
+const UPDATE_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+/// A package part that cannot be written in this time means a dead link.
+const UPDATE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hand a signed release to an agent over a fresh connection and return once
+/// its installer is starting. `package` is the asset for the agent's own
+/// target. The agent checks everything again, so nothing here is a security
+/// decision.
+pub async fn push_update(
+    conn: &mut Connection,
+    manifest: &[u8],
+    signature: &str,
+    package: &[u8],
+    mut progress: impl FnMut(u64),
+) -> Result<(), String> {
+    async fn send(conn: &mut Connection, msg: ClientMsg) -> Result<(), String> {
+        match tokio::time::timeout(UPDATE_WRITE_TIMEOUT, conn.send(&msg)).await {
+            Ok(Ok(())) => Ok(()),
+            // The agent closes the session after refusing; its reason is
+            // still queued for reading.
+            Ok(Err(e)) => Err(match reply(conn).await {
+                Err(reason) => reason,
+                Ok(_) => e.to_string(),
+            }),
+            Err(_) => Err("the agent stopped reading".into()),
+        }
+    }
+    async fn reply(conn: &mut Connection) -> Result<UpdateReply, String> {
+        let next = async {
+            loop {
+                match conn.recv().await.map_err(|e| e.to_string())? {
+                    ServerMsg::Update(r) => return r,
+                    ServerMsg::Error { message, .. } => return Err(message),
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(UPDATE_REPLY_TIMEOUT, next)
+            .await
+            .unwrap_or_else(|_| Err("the agent did not answer".into()))
+    }
+
+    match &conn.host_info.update {
+        None => return Err("this agent is too old to update itself".into()),
+        Some(u) => {
+            if let Some(why) = &u.blocked {
+                return Err(why.clone());
+            }
+        }
+    }
+    send(
+        conn,
+        ClientMsg::UpdateBegin {
+            manifest: manifest.to_vec(),
+            signature: signature.to_string(),
+        },
+    )
+    .await?;
+    match reply(conn).await? {
+        UpdateReply::Send { size, .. } if size == package.len() as u64 => {}
+        UpdateReply::Send { asset, .. } => {
+            return Err(format!("the agent asked for a different package ({asset})"));
+        }
+        UpdateReply::Installing => return Err("unexpected reply from the agent".into()),
+    }
+    let mut sent = 0u64;
+    for part in package.chunks(UPDATE_CHUNK) {
+        send(conn, ClientMsg::UpdateChunk(part.to_vec())).await?;
+        sent += part.len() as u64;
+        progress(sent);
+    }
+    send(conn, ClientMsg::UpdateFinish).await?;
+    match reply(conn).await? {
+        UpdateReply::Installing => Ok(()),
+        UpdateReply::Send { .. } => Err("unexpected reply from the agent".into()),
+    }
 }

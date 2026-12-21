@@ -98,9 +98,16 @@ const RYZEN_V1: &[u8] = b"RZ01";
 const PAWNIO_V1: &[u8] = b"PIO1";
 const LINUX_CPU_V1: &[u8] = b"LC01";
 const SENSOR_IDS: &[u8] = b"RS01";
+const UPDATE_V1: &[u8] = b"UP01";
 
 pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
     let mut bytes = postcard::to_stdvec(msg)?;
+    if let ServerMsg::Welcome { host_info, .. } = msg
+        && let Some(update) = &host_info.update
+    {
+        bytes.extend_from_slice(UPDATE_V1);
+        bytes.extend(postcard::to_stdvec(update)?);
+    }
     if let ServerMsg::Detail(d) = msg
         && let Some(data) = &d.ryzen
     {
@@ -156,6 +163,13 @@ pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, C
     let (flags, payload) = read_frame(r).await?;
     let raw = unpack(flags, &payload)?;
     let (mut msg, mut tail) = postcard::take_from_bytes::<ServerMsg>(&raw)?;
+    if let ServerMsg::Welcome { host_info, .. } = &mut msg
+        && let Some(bytes) = tail.strip_prefix(UPDATE_V1)
+    {
+        let (update, rest) = postcard::take_from_bytes(bytes)?;
+        host_info.update = Some(update);
+        tail = rest;
+    }
     if let ServerMsg::Detail(d) = &mut msg
         && let Some(bytes) = tail.strip_prefix(RYZEN_V1)
     {
@@ -314,6 +328,44 @@ mod tests {
             assert_eq!(old.peak_mhz, Some(4400.0));
             assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), extended);
         }
+    }
+
+    #[tokio::test]
+    async fn update_support_is_an_optional_welcome_extension() {
+        let welcome = |update| ServerMsg::Welcome {
+            protocol_version: 2,
+            host_info: HostStaticInfo {
+                host_id: "box".into(),
+                hostname: "box".into(),
+                os_kind: OsKind::Linux,
+                os_version: String::new(),
+                kernel_version: String::new(),
+                cpu_model: String::new(),
+                physical_cores: 1,
+                logical_cores: 1,
+                total_mem_bytes: 0,
+                total_swap_bytes: 0,
+                gpu_names: vec![],
+                agent_version: "0.2.0".into(),
+                update,
+            },
+            allow_actions: false,
+        };
+        let legacy = welcome(None);
+        let new = welcome(Some(AgentUpdate {
+            target: Some("linux-x86_64-deb".into()),
+            blocked: Some("off".into()),
+            last: Some(UpdateOutcome::default()),
+        }));
+        let frame = encode_server(&new).unwrap();
+        // An older viewer reads the welcome and ignores the extension.
+        assert_eq!(
+            decode_payload::<ServerMsg>(frame[4], &frame[5..]).unwrap(),
+            legacy
+        );
+        assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), new);
+        let old = encode_server(&legacy).unwrap();
+        assert_eq!(read_server(&mut old.as_slice()).await.unwrap(), legacy);
     }
 
     #[tokio::test]

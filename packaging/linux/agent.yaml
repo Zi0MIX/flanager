@@ -1,0 +1,35 @@
+# nfpm configuration for the headless agent. Built by build.sh.
+name: flanager-agent
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: admin
+maintainer: flanager <https://github.com/Zi0MIX/flanager>
+description: flanager monitoring agent (headless)
+homepage: https://github.com/Zi0MIX/flanager
+license: AGPL-3.0-only
+contents:
+  - src: ${PROGRAM}
+    dst: /usr/bin/flanager-agent
+    expand: true
+    file_info: { mode: 0755 }
+  - dst: /usr/lib/flanager
+    type: dir
+    file_info: { mode: 0755 }
+  - src: ${MARKER}
+    dst: /usr/lib/flanager/flanager-agent.package
+    expand: true
+    file_info: { mode: 0644 }
+  - src: examples/agent.toml
+    dst: /usr/share/doc/flanager-agent/agent.toml
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/flanager-agent/LICENSE
+    file_info: { mode: 0644 }
+scripts:
+  postinstall: packaging/linux/agent-postinstall.sh
+  preremove: packaging/linux/agent-preremove.sh
+overrides:
+  deb: { depends: ["libc6 (>= 2.28)"] }
+  rpm: { depends: ["glibc >= 2.28"] }

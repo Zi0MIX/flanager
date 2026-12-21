@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=flanager
+Comment=Task manager for a fleet of machines
+Exec=/usr/bin/flanager
+Icon=flanager
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=flanager

@@ -86,6 +86,26 @@ fn program_of(command_line: &str) -> PathBuf {
     PathBuf::from(program)
 }
 
+/// The configuration in a service command line, as [`install`] writes it.
+fn config_of(command_line: &str) -> Option<PathBuf> {
+    let (_, rest) = command_line.split_once(" --config ")?;
+    let rest = rest.trim();
+    let path = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest.split(' ').next()?,
+    };
+    (!path.is_empty()).then(|| path.into())
+}
+
+pub(super) fn registered_config() -> Option<PathBuf> {
+    let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .ok()?
+        .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)
+        .ok()?;
+    let config = service.query_config().ok()?;
+    config_of(&config.executable_path.to_string_lossy())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn require_absent(manager: &ServiceManager, name: &str) -> Result<(), ServiceError> {
     match manager.open_service(name, ServiceAccess::QUERY_STATUS) {
@@ -101,6 +121,16 @@ fn require_absent(manager: &ServiceManager, name: &str) -> Result<(), ServiceErr
                 "{name} is already installed. {remedy}"
             )))
         }
+    }
+}
+
+pub(super) fn registered() -> Result<bool, ServiceError> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| access_error("cannot open the service manager", e))?;
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(_) => Ok(true),
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => Ok(false),
+        Err(e) => Err(access_error("cannot check the service", e)),
     }
 }
 
@@ -509,8 +539,20 @@ pub fn uninstall(dry_run: bool) -> Result<(), ServiceError> {
         .map_err(|e| access_error("cannot identify the installed executable", e))?;
     let bin = program_of(&config.executable_path.to_string_lossy());
     remove_service(&manager, SERVICE_NAME, service)?;
-    // Remove the copy install made, unless that is what is running now.
-    if bin.parent().is_some_and(|d| {
+    // Remove the copy install made, unless that is what is running now or a
+    // package put it there.
+    let layout = flanager_update::Layout::system();
+    let agent = flanager_update::Component::Agent;
+    if layout.installed(agent).is_some()
+        && bin
+            .as_os_str()
+            .eq_ignore_ascii_case(layout.program(agent).as_os_str())
+    {
+        println!(
+            "kept {}, which belongs to the installed package",
+            bin.display()
+        );
+    } else if bin.parent().is_some_and(|d| {
         d.as_os_str()
             .eq_ignore_ascii_case(install_dir().as_os_str())
     }) {
@@ -684,6 +726,23 @@ mod tests {
         assert!(check_log_dir(shared, true, default).is_err());
         assert!(check_log_dir(custom, true, default).is_err());
         assert!(check_log_dir(custom, false, default).is_ok());
+    }
+
+    #[test]
+    fn upgrades_keep_the_registered_configuration() {
+        for (line, config) in [
+            (
+                r#""C:\Program Files\flanager\flanager-agent.exe" agent --service --config "D:\my conf\a.toml""#,
+                Some(r"D:\my conf\a.toml"),
+            ),
+            (
+                r"C:\t\f.exe agent --service --config D:\a.toml",
+                Some(r"D:\a.toml"),
+            ),
+            (r"C:\t\f.exe agent --service", None),
+        ] {
+            assert_eq!(config_of(line), config.map(PathBuf::from), "{line}");
+        }
     }
 
     #[test]

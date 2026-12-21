@@ -40,6 +40,30 @@ pub struct HostStaticInfo {
     pub gpu_names: Vec<String>,
     /// Agent build version, e.g. "0.1.0".
     pub agent_version: String,
+    /// Whether and how this agent accepts updates from a viewer. Sent as a
+    /// protocol 2 extension of `Welcome`; `None` for agents before 0.2.
+    #[serde(skip)]
+    pub update: Option<AgentUpdate>,
+}
+
+/// An agent's answer to "can I update you, and with what".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUpdate {
+    /// The package kind this agent was installed from, for example
+    /// "linux-x86_64-rpm". `None` when it was not installed from a package.
+    pub target: Option<String>,
+    /// Why the agent refuses updates, or `None` when it accepts them.
+    pub blocked: Option<String>,
+    /// The last update attempted on this machine.
+    pub last: Option<UpdateOutcome>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOutcome {
+    pub version: String,
+    pub ok: bool,
+    pub message: String,
+    pub finished_unix: u64,
 }
 
 impl HostStaticInfo {

@@ -16,6 +16,12 @@ allow_actions = false
 # disk I/O and GPU usage of other users' processes are visible. Off by default
 # because that capability lets the agent read any file.
 full_process_visibility = false
+# Let connected viewers send newer flanager releases, which install as root or
+# SYSTEM. Every release must carry the flanager release signature and be newer
+# than the installed one. Works only when the agent was installed from a
+# package. Off by default. On Linux, run `flanager-agent agent install` after
+# changing it.
+allow_updates = false
 # Docker Engine socket. Defaults to /var/run/docker.sock or
 # \\.\pipe\docker_engine (used only when present); "" disables container metrics.
 # On Linux, explicitly setting this socket adds the root-equivalent docker

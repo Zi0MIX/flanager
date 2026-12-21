@@ -254,7 +254,8 @@ impl RemoteTask {
                         ServerMsg::Error { code, message } => {
                             return Exit::Lost(format!("agent error {code}: {message}"));
                         }
-                        ServerMsg::Welcome { .. } => {}
+                        // Updates use their own connection.
+                        ServerMsg::Welcome { .. } | ServerMsg::Update(_) => {}
                     }
                     if data { self.repaint.data(); } else { self.repaint.request(); }
                 }
@@ -389,6 +390,7 @@ mod tests {
                         total_swap_bytes: 0,
                         gpu_names: vec![],
                         agent_version: env!("CARGO_PKG_VERSION").into(),
+                        update: None,
                     },
                 },
             )

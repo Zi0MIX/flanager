@@ -53,7 +53,7 @@ macro_rules! say {
     };
 }
 
-fn printable(s: &str) -> String {
+pub(crate) fn printable(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
         .collect()
@@ -244,7 +244,7 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
                     for note in report.notes { say!("  note: {note}"); }
                     return Ok(());
                 }
-                ServerMsg::ProcessInspection(_) | ServerMsg::Pong(_) | ServerMsg::Welcome { .. } | ServerMsg::ActionResult { .. } => {}
+                ServerMsg::ProcessInspection(_) | ServerMsg::Pong(_) | ServerMsg::Welcome { .. } | ServerMsg::Update(_) | ServerMsg::ActionResult { .. } => {}
             }
             if args.count.is_some_and(|c| frames >= c) {
                 return Ok(());

@@ -1,0 +1,64 @@
+<!-- Windows Installer package for the headless agent. Built by build.ps1. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="flanager agent" Manufacturer="flanager" Version="$(var.NumericVersion)"
+           UpgradeCode="C8D513BC-2503-42AF-8745-2A7AF4CD7727" Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="flanager agent $(var.Version)" />
+    <!-- Inside the transaction, so a failed upgrade restores the old version.
+         Pre-releases share a numeric version, hence same-version upgrades. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of the flanager agent is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <!-- Always install this package's files, also over a copy placed by hand. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Zi0MIX/flanager" />
+    <Icon Id="flanager.ico" SourceFile="$(var.Assets)\flanager.ico" />
+    <Property Id="ARPPRODUCTICON" Value="flanager.ico" />
+
+    <!-- Upgrades and removal use the directory chosen at first install. -->
+    <Property Id="INSTALLDIR">
+      <RegistrySearch Id="PreviousInstallDir" Root="HKLM" Key="SOFTWARE\flanager" Name="InstallDir"
+                      Type="raw" Bitness="always64" />
+    </Property>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="flanager" />
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLDIR" Id="AgentProgram">
+        <File Id="AgentExe" Name="flanager-agent.exe" Source="$(var.Program)" KeyPath="yes" />
+        <!-- Stopped here, registered and started by the program itself. -->
+        <ServiceControl Id="StopAgent" Name="flanager-agent" Stop="both" Wait="yes" />
+      </Component>
+      <Component Directory="INSTALLDIR" Id="AgentMarker">
+        <File Name="flanager-agent.package" Source="$(var.Marker)" KeyPath="yes" />
+      </Component>
+      <!-- Shared with the desktop package: same GUID, reference counted. -->
+      <Component Directory="INSTALLDIR" Id="InstallDirRecord" Guid="6091B16F-4BA9-44CB-B902-C5C0DA511428">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\flanager" Name="InstallDir" Value="[INSTALLDIR]"
+                       Type="string" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- WixQuietExec needs no console, which SYSTEM cannot always create, and
+         puts the program's output into the installation log. -->
+    <SetProperty Id="SetUpAgent" Before="SetUpAgent" Sequence="execute"
+                 Value="&quot;[INSTALLDIR]flanager-agent.exe&quot; agent install --packaged" />
+    <!-- An upgrade or repair does not register a service that was removed. -->
+    <SetProperty Action="SetSetUpAgentUpgrade" Id="SetUpAgent" After="SetSetUpAgent" Sequence="execute"
+                 Value="&quot;[INSTALLDIR]flanager-agent.exe&quot; agent install --packaged --upgrade"
+                 Condition="WIX_UPGRADE_DETECTED OR Installed" />
+    <CustomAction Id="SetUpAgent" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="RemoveAgent" Before="RemoveAgent" Sequence="execute"
+                 Value="&quot;[INSTALLDIR]flanager-agent.exe&quot; agent uninstall --packaged" />
+    <CustomAction Id="RemoveAgent" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="SetUpAgent" Before="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveAgent" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

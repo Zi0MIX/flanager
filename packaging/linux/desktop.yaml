@@ -1,0 +1,42 @@
+# nfpm configuration for the desktop app. Built by build.sh.
+name: flanager
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: admin
+maintainer: flanager <https://github.com/Zi0MIX/flanager>
+description: Native task manager for a small fleet of machines
+homepage: https://github.com/Zi0MIX/flanager
+license: AGPL-3.0-only
+contents:
+  - src: ${PROGRAM}
+    dst: /usr/bin/flanager
+    expand: true
+    file_info: { mode: 0755 }
+  - dst: /usr/lib/flanager
+    type: dir
+    file_info: { mode: 0755 }
+  - src: ${MARKER}
+    dst: /usr/lib/flanager/flanager.package
+    expand: true
+    file_info: { mode: 0644 }
+  - src: packaging/linux/flanager.desktop
+    dst: /usr/share/applications/flanager.desktop
+    file_info: { mode: 0644 }
+  - src: crates/flanager-cli/assets/flanager.png
+    dst: /usr/share/icons/hicolor/256x256/apps/flanager.png
+    file_info: { mode: 0644 }
+  - src: examples/flanager.toml
+    dst: /usr/share/doc/flanager/flanager.toml
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/flanager/LICENSE
+    file_info: { mode: 0644 }
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.28)"]
+    recommends: ["libxkbcommon0", "libvulkan1", "pkexec"]
+  rpm:
+    depends: ["glibc >= 2.28"]
+    recommends: ["libxkbcommon", "vulkan-loader", "polkit"]

@@ -53,6 +53,27 @@ impl Default for UiConfig {
     }
 }
 
+/// `[updates]`: how the desktop app looks for new releases.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpdatesConfig {
+    /// Look for a new release at startup and once a day. Installing always
+    /// needs a click.
+    pub check: bool,
+    /// An `https://` address or a directory to use instead of the official
+    /// GitHub releases. Releases must carry the official signature either way.
+    pub source: Option<String>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            source: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostEntry {
     pub id: String,
@@ -68,6 +89,7 @@ pub struct HostEntry {
 pub struct ClientConfig {
     pub path: Option<PathBuf>,
     pub ui: UiConfig,
+    pub updates: UpdatesConfig,
     pub tls: Option<TlsPaths>,
     pub hosts: Vec<HostEntry>,
     /// Non-fatal problems worth showing to the user.
@@ -79,6 +101,8 @@ pub struct ClientConfig {
 struct Raw {
     #[serde(default)]
     ui: RawUi,
+    #[serde(default)]
+    updates: UpdatesConfig,
     tls: Option<RawTls>,
     #[serde(default)]
     hosts: Vec<RawHost>,
@@ -270,6 +294,7 @@ impl ClientConfig {
         Ok(Self {
             path: Some(path.to_path_buf()),
             ui,
+            updates: raw.updates,
             tls,
             hosts,
             warnings,
@@ -345,6 +370,9 @@ linked_guests = ["win-server-wsl"]
         let c = ClientConfig::parse("", Path::new("f.toml")).unwrap();
         assert!(c.hosts.is_empty());
         assert_eq!(c.ui, UiConfig::default());
+        assert!(c.updates.check && c.updates.source.is_none());
+        let off = ClientConfig::parse("[updates]\ncheck = false\n", Path::new("f.toml")).unwrap();
+        assert!(!off.updates.check);
     }
 
     #[test]

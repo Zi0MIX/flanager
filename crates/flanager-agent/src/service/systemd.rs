@@ -9,6 +9,9 @@ const UNIT_DIR: &str = "/etc/systemd/system";
 const SERVICE_USER: &str = "flanager";
 /// Where `install` copies the binary when its location is not root-only.
 const INSTALL_DIR: &str = "/usr/local/lib/flanager";
+/// Root helper that installs updates the agent received.
+const UPDATE_PATH: &str = "flanager-update.path";
+const UPDATE_SERVICE: &str = "flanager-update.service";
 
 // systemd waits for this datagram before declaring a Type=notify unit
 // started. A configuration, key or bind error exits before this point.
@@ -44,6 +47,7 @@ pub fn render_unit(
     docker_group: bool,
     allow_actions: bool,
     full_visibility: bool,
+    updates: bool,
 ) -> String {
     let mut caps = vec!["CAP_SYS_PTRACE"];
     if full_visibility {
@@ -55,6 +59,13 @@ pub fn render_unit(
     let caps = caps.join(" ");
     let groups = if docker_group {
         "SupplementaryGroups=docker\n"
+    } else {
+        ""
+    };
+    // The only place the agent can write: received packages wait there for
+    // the root helper.
+    let state = if updates {
+        "StateDirectory=flanager\nStateDirectoryMode=0750\n"
     } else {
         ""
     };
@@ -83,7 +94,7 @@ AmbientCapabilities={caps}
 CapabilityBoundingSet={caps}
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
+{state}ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=no
 ProtectKernelTunables=yes
@@ -109,6 +120,92 @@ WantedBy=multi-user.target
         exe = quote(exe),
         config = quote(config),
     )
+}
+
+/// The path unit that notices a received update, and the root service it
+/// starts. The service takes no input from the agent except files, whose
+/// release signature it verifies itself.
+fn render_update_units(exe: &Path) -> [(&'static str, String); 2] {
+    let spool = flanager_update::installed::LINUX_SPOOL;
+    let request = flanager_update::installed::REQUEST_NAME;
+    [
+        (
+            UPDATE_PATH,
+            format!(
+                "\
+# Installed by `flanager agent install` because allow_updates = true.
+[Unit]
+Description=Watch for a flanager agent update
+
+[Path]
+PathExists={spool}/{request}
+Unit={UPDATE_SERVICE}
+
+[Install]
+WantedBy=multi-user.target
+"
+            ),
+        ),
+        (
+            UPDATE_SERVICE,
+            format!(
+                "\
+# Installed by `flanager agent install` because allow_updates = true.
+[Unit]
+Description=Verify and install a flanager agent update
+Documentation=https://github.com/Zi0MIX/flanager
+
+[Service]
+Type=oneshot
+ExecStart={exe} update apply --spool {spool}
+TimeoutStartSec=600
+",
+                exe = quote(exe),
+            ),
+        ),
+    ]
+}
+
+/// Whether the root helper is there to install what the agent receives.
+pub(crate) fn updates_ready() -> bool {
+    Path::new(UNIT_DIR).join(UPDATE_PATH).exists()
+}
+
+pub(super) fn registered() -> bool {
+    unit_path().exists()
+}
+
+pub(super) fn registered_config() -> Option<PathBuf> {
+    unit_config(&std::fs::read_to_string(unit_path()).ok()?)
+}
+
+/// Install the update helper, or remove it when updates are off.
+fn set_update_units(
+    dir: &Path,
+    exe: Option<&Path>,
+    mut systemctl: impl FnMut(&[&str]) -> Result<String, ServiceError>,
+) -> Result<(), ServiceError> {
+    let Some(exe) = exe else {
+        if dir.join(UPDATE_PATH).exists() {
+            systemctl(&["disable", "--now", UPDATE_PATH])?;
+        }
+        for unit in [UPDATE_PATH, UPDATE_SERVICE] {
+            match std::fs::remove_file(dir.join(unit)) {
+                Ok(()) => println!("removed {unit}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ServiceError::Failed(format!("cannot remove {unit}: {e}"))),
+            }
+        }
+        return Ok(());
+    };
+    for (unit, text) in render_update_units(exe) {
+        std::fs::write(dir.join(unit), text)
+            .map_err(|e| ServiceError::Failed(format!("cannot write {unit}: {e}")))?;
+    }
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", "--now", UPDATE_PATH])?;
+    println!("enabled {UPDATE_PATH}: viewers can send signed updates");
+    Ok(())
 }
 
 /// systemd ExecStart quoting: `%` and `$` are escaped (specifiers and
@@ -263,12 +360,19 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         ),
     };
     let docker_group = needs_docker_group(&cfg.docker) && group_exists("docker");
+    // The helper runs the packaged program as root, so only offer it when
+    // that is what is being installed.
+    let packaged = flanager_update::installed::Layout::system()
+        .running(flanager_update::Component::Agent)
+        .is_some();
+    let updates = cfg.allow_updates && packaged;
     let unit = render_unit(
         &target,
         &opts.config,
         docker_group,
         cfg.allow_actions,
         cfg.full_process_visibility,
+        updates,
     );
     let key = super::absolute(&cfg.tls.key);
     let mut plan = Vec::new();
@@ -290,6 +394,11 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         plan.push("grant root-equivalent Docker socket access via the docker group".into());
     }
     plan.push(format!("write {}", unit_path().display()));
+    if updates {
+        plan.push(format!(
+            "enable {UPDATE_PATH}, which installs signed updates as root when the agent receives one"
+        ));
+    }
     plan.push(format!(
         "systemctl daemon-reload && systemctl enable --now {SERVICE_NAME}"
     ));
@@ -349,6 +458,16 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             "{e}. Check permissions for {SERVICE_USER}, the listening port and journalctl -u {SERVICE_NAME}"
         )))?;
     println!("enabled and started {SERVICE_NAME}.service");
+    set_update_units(
+        Path::new(UNIT_DIR),
+        updates.then_some(target.as_path()),
+        |args| run_cmd("systemctl", args),
+    )?;
+    if cfg.allow_updates && !packaged {
+        println!(
+            "note: allow_updates needs the flanager-agent package; this copy was installed by hand and stays that way"
+        );
+    }
     if needs_docker_group(&cfg.docker) && !docker_group {
         println!(
             "note: no 'docker' group found; container metrics stay off until Docker is installed and the unit is reinstalled"
@@ -387,24 +506,45 @@ fn copy_binary(from: &Path, to: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// The binary a unit file runs (first word of `ExecStart=`).
-fn unit_binary(unit: &str) -> Option<PathBuf> {
-    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
-    let word = if let Some(rest) = line.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => out.push(chars.next()?),
-                '"' => break,
-                c => out.push(c),
+/// The words of a unit file's `ExecStart=`, as [`quote`] writes them.
+fn unit_command(unit: &str) -> Vec<String> {
+    let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let mut words = Vec::new();
+    let mut chars = line.unwrap_or_default().chars().peekable();
+    while let Some(first) = chars.next() {
+        if first.is_whitespace() {
+            continue;
+        }
+        let mut word = String::new();
+        if first == '"' {
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => word.extend(chars.next()),
+                    '"' => break,
+                    c => word.push(c),
+                }
+            }
+        } else {
+            word.push(first);
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                word.push(c);
             }
         }
-        out
-    } else {
-        line.split_whitespace().next()?.to_string()
-    };
-    Some(PathBuf::from(word.replace("%%", "%").replace("$$", "$")))
+        words.push(word.replace("%%", "%").replace("$$", "$"));
+    }
+    words
+}
+
+/// The binary a unit file runs.
+fn unit_binary(unit: &str) -> Option<PathBuf> {
+    unit_command(unit).into_iter().next().map(PathBuf::from)
+}
+
+/// The configuration a unit file passes to the agent.
+fn unit_config(unit: &str) -> Option<PathBuf> {
+    let mut words = unit_command(unit).into_iter();
+    words.find(|w| w == "--config")?;
+    words.next().map(PathBuf::from)
 }
 
 fn firewall_hint(port: u16) {
@@ -431,7 +571,9 @@ pub fn uninstall(dry_run: bool) -> Result<(), ServiceError> {
             "removing a systemd unit needs root; re-run with sudo".into(),
         ));
     }
-    remove_unit(&path, |args| run_cmd("systemctl", args))
+    remove_unit(&path, |args| run_cmd("systemctl", args))?;
+    set_update_units(Path::new(UNIT_DIR), None, |args| run_cmd("systemctl", args))?;
+    run_cmd("systemctl", &["daemon-reload"]).map(|_| ())
 }
 
 fn remove_unit(
@@ -541,12 +683,49 @@ mod tests {
                 group,
                 false,
                 false,
+                false,
             );
             assert_eq!(
                 unit.contains("SupplementaryGroups=docker"),
                 value == Some("/var/run/docker.sock")
             );
         }
+    }
+
+    #[test]
+    fn update_helper_follows_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("/usr/bin/flanager-agent");
+        let mut calls = Vec::new();
+        let mut run = |on: bool| {
+            set_update_units(dir.path(), on.then_some(exe), |a| {
+                calls.push(a.join(" "));
+                Ok(String::new())
+            })
+            .unwrap();
+        };
+        run(false);
+        run(true);
+        let service = std::fs::read_to_string(dir.path().join(UPDATE_SERVICE)).unwrap();
+        assert!(service.contains(
+            "ExecStart=/usr/bin/flanager-agent update apply --spool /var/lib/flanager\n"
+        ));
+        let path = std::fs::read_to_string(dir.path().join(UPDATE_PATH)).unwrap();
+        assert!(path.contains("PathExists=/var/lib/flanager/request\n"));
+        run(false);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(
+            calls,
+            [
+                "daemon-reload",
+                "enable --now flanager-update.path",
+                "disable --now flanager-update.path"
+            ]
+        );
+        let unit =
+            |updates| render_unit(exe, Path::new("/etc/a.toml"), false, false, false, updates);
+        assert!(unit(true).contains("StateDirectory=flanager\n"));
+        assert!(!unit(false).contains("StateDirectory"));
     }
 
     #[test]
@@ -574,6 +753,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert!(u.contains(
             "ExecStart=/usr/local/bin/flanager-agent agent --config /etc/flanager/agent.toml\n"
@@ -590,16 +770,23 @@ mod tests {
     fn unit_with_actions_and_spaces() {
         let u = render_unit(
             Path::new("/opt/my tools/flanager"),
-            Path::new("/etc/flanager/agent.toml"),
+            Path::new("/srv/50% \"new\"/agent.toml"),
             false,
             true,
             true,
+            false,
         );
         assert!(u.contains("ExecStart=\"/opt/my tools/flanager\" agent"));
         assert_eq!(
             unit_binary(&u).unwrap(),
             Path::new("/opt/my tools/flanager")
         );
+        // An upgrade keeps the configuration the service was registered with.
+        assert_eq!(
+            unit_config(&u).unwrap(),
+            Path::new("/srv/50% \"new\"/agent.toml")
+        );
+        assert_eq!(unit_config("[Service]\nExecStart=/bin/true\n"), None);
         assert!(u.contains("CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_KILL"));
         assert!(!u.contains("SupplementaryGroups"));
     }
@@ -612,6 +799,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(
             u.contains("ExecStart=/opt/100%%/$$HOME/flanager agent"),
@@ -620,6 +808,10 @@ mod tests {
         assert_eq!(
             unit_binary(&u).unwrap(),
             Path::new("/opt/100%/$HOME/flanager")
+        );
+        assert_eq!(
+            unit_config(&u).unwrap(),
+            Path::new("/etc/flanager/agent.toml")
         );
         for line in [
             "MemoryMax=",

@@ -42,6 +42,8 @@ struct RawAgent {
     allow_actions: bool,
     #[serde(default)]
     full_process_visibility: bool,
+    #[serde(default)]
+    allow_updates: bool,
     docker_endpoint: Option<String>,
 }
 
@@ -74,6 +76,9 @@ pub struct AgentConfig {
     /// per-process disk I/O and GPU usage of other users' processes is
     /// visible. Off by default because it lets the agent read any file.
     pub full_process_visibility: bool,
+    /// Accept newer signed releases from viewers. Only for agents installed
+    /// from a package.
+    pub allow_updates: bool,
     pub docker: DockerEndpoint,
     pub tls: TlsPaths,
 }
@@ -161,6 +166,7 @@ impl AgentConfig {
             ring_buffer_secs: a.ring_buffer_secs,
             allow_actions: a.allow_actions,
             full_process_visibility: a.full_process_visibility,
+            allow_updates: a.allow_updates,
             docker: DockerEndpoint::from_config(a.docker_endpoint.as_deref()),
             tls: TlsPaths {
                 ca_cert: resolve(&base, &raw.tls.ca_cert),
@@ -245,7 +251,7 @@ server_key = "node.key"
         let text = include_str!("../../../examples/agent.toml");
         let c = AgentConfig::parse(text, Path::new("/etc/flanager/agent.toml")).unwrap();
         assert_eq!(c.host_id, "build-server");
-        assert!(!c.allow_actions && !c.full_process_visibility);
+        assert!(!c.allow_actions && !c.full_process_visibility && !c.allow_updates);
         assert_eq!(c.docker, DockerEndpoint::Default);
     }
 }

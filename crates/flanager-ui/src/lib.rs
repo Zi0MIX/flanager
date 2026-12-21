@@ -16,6 +16,7 @@ mod repaint;
 mod sidebar;
 mod theme;
 mod ufmt;
+mod updates;
 mod views;
 mod widgets;
 
@@ -86,6 +87,7 @@ pub(crate) static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::
 
 pub fn run(config: Option<PathBuf>) -> Result<(), UiError> {
     let _ = STARTED.set(std::time::Instant::now());
+    let config_path = config.clone();
     let (cfg, watch, banner) = match config {
         Some(p) => (ClientConfig::load(&p)?, Some(p), None),
         None => match flanager_proto::config::default_path() {
@@ -118,6 +120,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), UiError> {
         ],
         None => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
     };
+    let banner = updates::finished_message().or(banner);
     let mut payload = Some((cfg, watch, banner));
     let mut last_err = String::new();
     for (i, backends) in attempts.iter().enumerate() {
@@ -129,7 +132,8 @@ pub fn run(config: Option<PathBuf>) -> Result<(), UiError> {
             Box::new(|cc| {
                 created = true;
                 let (cfg, watch, banner) = payload.take().expect("app created once");
-                match app::FlanagerApp::new(cc, |rp| fleet::Fleet::new(cfg, watch, rp), banner) {
+                let build = |rp| fleet::Fleet::new(cfg, watch, rp);
+                match app::FlanagerApp::new(cc, build, banner, config_path.clone()) {
                     Ok(app) => Ok(Box::new(app)),
                     Err(e) => {
                         let msg = e.to_string();

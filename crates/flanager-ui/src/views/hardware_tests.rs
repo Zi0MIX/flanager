@@ -29,6 +29,7 @@ fn host() -> HostState {
         total_swap_bytes: 0,
         gpu_names: vec![],
         agent_version: "test".into(),
+        update: None,
     });
     state
 }

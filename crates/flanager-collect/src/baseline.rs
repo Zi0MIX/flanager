@@ -77,6 +77,7 @@ impl SystemCollector {
             total_swap_bytes: sys.total_swap(),
             gpu_names: Vec::new(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            update: None,
         };
         os.refine_static(&mut info);
 

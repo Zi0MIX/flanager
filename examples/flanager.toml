@@ -12,6 +12,11 @@ show_local_host = true         # show this machine, sampled in-process, without 
 local_display_name = "Workstation"
 max_fps = 60                   # redraw cap while you use the window, 10..240
 
+[updates]
+check = true                   # look for a signed release at startup and once a day
+# Use a mirror or a directory instead of the official GitHub releases.
+# source = "https://mirror.example/flanager"
+
 [tls]
 ca_cert = "certs/ca.crt"
 client_cert = "certs/client.crt"

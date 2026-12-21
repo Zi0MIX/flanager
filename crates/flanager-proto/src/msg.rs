@@ -44,6 +44,30 @@ pub enum ClientMsg {
         pid: u32,
         start_time_unix: u64,
     },
+    // Sent only to agents whose `HostStaticInfo::update` is present. The
+    // agent trusts the release signature, never the viewer that relays it.
+    UpdateBegin {
+        /// The release manifest, exactly as signed.
+        manifest: Vec<u8>,
+        signature: String,
+    },
+    /// The next part of the package, at most [`UPDATE_CHUNK`] bytes.
+    UpdateChunk(Vec<u8>),
+    /// The package is complete: verify and install it.
+    UpdateFinish,
+}
+
+/// Size of the package parts in [`ClientMsg::UpdateChunk`]. Fits the agent's
+/// 64 KiB limit on client frames.
+pub const UPDATE_CHUNK: usize = 48 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateReply {
+    /// The manifest is genuine and newer: send this asset.
+    Send { asset: String, size: u64 },
+    /// The package is verified and the installer is starting. The agent
+    /// restarts, so the connection drops next.
+    Installing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +101,7 @@ pub enum ServerMsg {
     },
     Pong(u64),
     ProcessInspection(Result<ProcessInspection, String>),
+    Update(Result<UpdateReply, String>),
 }
 
 /// One on-demand observation. References alone do not establish a wait.

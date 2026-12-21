@@ -1,34 +1,53 @@
 name: release
 
+# Every push to main becomes a signed, published release. Other branches and
+# pull requests are only tested; a manual run also builds the packages.
 on:
   pull_request:
   push:
     branches: ["**"]
-    tags: ["v*"]
   workflow_dispatch:
+
+# One release at a time, so that version numbers never collide. When several
+# pushes wait, the newest one is released.
+concurrency:
+  group: release-${{ github.ref }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  BUILD_NAME: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
 
 jobs:
+  # The version in Cargo.toml if it is newer than every release, otherwise the
+  # next patch version. Installations only accept newer versions.
+  version:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: pick
+        run: |
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ -n "$version" ] || { echo "Cargo.toml needs a plain x.y.z version" >&2; exit 1; }
+          tags=$(git ls-remote --tags --refs origin 'v*')
+          latest=$(printf '%s\n' "$tags" | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n 1)
+          newest=$(printf '%s\n' "$latest" "$version" | sort -V | tail -n 1)
+          if [ "$newest" = "$latest" ]; then
+            version="${latest%.*}.$((${latest##*.} + 1))"
+          fi
+          echo "Building $version (last release: ${latest:-none})"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   minimum-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.90.0 --profile minimal
       - run: cargo +1.90.0 check --locked --workspace --all-targets
-      - name: Require the release tag to match the workspace version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "flanager-cli") | .version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "Expected v$version, got $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
 
   test:
     strategy:
@@ -44,14 +63,24 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p flanager-cli --no-default-features --locked
+      # Adds the signing tool, which nothing above builds.
+      - run: cargo clippy -p flanager-update --all-features --all-targets --locked -- -D warnings
+      - run: cargo test -p flanager-update --all-features --locked
 
   windows:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    needs: [test, minimum-rust]
+    needs: [version, test, minimum-rust]
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NAME: v${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup default stable
+      - name: Set the version
+        shell: bash
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
       # .cargo/config.toml links the C runtime statically.
       - name: Build flanager
         run: cargo build --release --locked -p flanager-cli
@@ -63,10 +92,27 @@ jobs:
       - name: Stage flanager-agent
         shell: bash
         run: cp target/release/flanager.exe "dist/flanager-agent-${BUILD_NAME}-windows-x86_64.exe"
+      - name: Build MSI packages
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$env:RUNNER_TEMP\wix\wix.exe" extension add --global WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Out dist -Wix "$env:RUNNER_TEMP\wix\wix.exe" `
+            -Desktop "dist/flanager-$env:BUILD_NAME-windows-x86_64.exe" `
+            -Agent "dist/flanager-agent-$env:BUILD_NAME-windows-x86_64.exe"
+      - name: Install and remove both packages
+        run: |
+          foreach ($msi in Get-ChildItem dist/*.msi) {
+            foreach ($action in '/i', '/x') {
+              $p = Start-Process msiexec -ArgumentList $action, "`"$($msi.FullName)`"", '/qn', '/l*v', 'msi.log' -Wait -PassThru
+              if ($p.ExitCode -ne 0) { Get-Content msi.log; throw "msiexec $action $($msi.Name): $($p.ExitCode)" }
+            }
+          }
       - name: Smoke test staged desktop and headless binaries
         shell: bash
         run: |
-          for binary in dist/flanager-*; do
+          for binary in dist/flanager-*-windows-x86_64.exe; do
             "$binary" --version
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -75,16 +121,22 @@ jobs:
           path: dist/*
 
   linux:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    needs: [test, minimum-rust]
+    needs: [version, test, minimum-rust]
     runs-on: ubuntu-latest
     env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NAME: v${{ needs.version.outputs.version }}
       # glibc baseline; NVML is loaded at runtime, so a static musl build is
       # not an option.
       TARGET: x86_64-unknown-linux-gnu.2.28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup default stable
+      - name: Set the version
+        shell: bash
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -107,10 +159,26 @@ jobs:
           size=$(stat -c %s "dist/flanager-agent-${BUILD_NAME}-linux-x86_64")
           echo "flanager-agent: $size bytes"
           test "$size" -lt 15000000
+      - name: Build deb and rpm packages
+        env:
+          NFPM: https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz
+          NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+        run: |
+          curl -fsSL "$NFPM" -o "$RUNNER_TEMP/nfpm.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/nfpm" && tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
+          PATH="$RUNNER_TEMP/nfpm:$PATH"
+          sh packaging/linux/build.sh "$VERSION" desktop "dist/flanager-${BUILD_NAME}-linux-x86_64" dist
+          sh packaging/linux/build.sh "$VERSION" agent "dist/flanager-agent-${BUILD_NAME}-linux-x86_64" dist
+      - name: Install and remove both deb packages
+        run: |
+          sudo dpkg -i dist/*.deb
+          flanager --version && flanager-agent --version
+          sudo dpkg -r flanager flanager-agent
       - name: Smoke test staged desktop and headless binaries
         shell: bash
         run: |
-          for binary in dist/flanager-*; do
+          for binary in dist/flanager-*-linux-x86_64; do
             "$binary" --version
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -118,21 +186,57 @@ jobs:
           name: linux
           path: dist/*
 
+  # The only job that sees the signing key. It cannot change the repository.
+  sign:
+    needs: [version, windows, linux]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Describe the packages
+        run: |
+          rustup default stable
+          cargo build --locked -p flanager-update --features release-tool --bin flanager-release
+          target/debug/flanager-release manifest --dir dist --version "$VERSION"
+      - name: Sign
+        env:
+          RELEASE_KEY: ${{ secrets.FLANAGER_RELEASE_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_KEY" > "$key"
+          target/debug/flanager-release sign --dir dist --key "$key"
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: dist/*
+          overwrite: true
+
   publish:
-    needs: [windows, linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, sign]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          name: release
           path: dist
-          merge-multiple: true
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      # Uploads everything before the release becomes visible.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest

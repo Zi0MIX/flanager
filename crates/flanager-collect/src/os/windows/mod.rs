@@ -569,6 +569,7 @@ mod tests {
             total_swap_bytes: 0,
             gpu_names: Vec::new(),
             agent_version: String::new(),
+            update: None,
         };
         p.refine_static(&mut info);
         assert!(info.os_version.starts_with("Windows"));

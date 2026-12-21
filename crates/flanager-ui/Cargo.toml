@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 flanager-proto.workspace = true
 flanager-collect.workspace = true
+flanager-update = { workspace = true, features = ["fetch"] }
 eframe = { version = "0.33", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland", "accesskit"] }
 # eframe enables no wgpu backends by itself: DX12, Vulkan, Metal and a GLES fallback (VMs without Vulkan).
 wgpu = "27"

@@ -3,6 +3,7 @@ Description=Flanager CPU power reader
 Requires=flanager-sensors.socket
 
 [Service]
+# /usr/bin/flanager-agent when installed from a package.
 ExecStart=/usr/local/bin/flanager-agent sensors serve
 User=root
 NoNewPrivileges=yes

@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 mod import_fleet;
 mod logging;
 mod probe;
+mod update;
 
 /// Exit codes.
 pub const EXIT_RUNTIME: u8 = 1;
@@ -68,6 +69,10 @@ enum Command {
     },
     /// Connect to one agent and print live data (test client).
     Probe(probe::ProbeArgs),
+    /// Find signed releases and update agents.
+    #[cfg_attr(not(feature = "gui"), command(hide = true))]
+    #[command(subcommand)]
+    Update(update::UpdateCmd),
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -75,6 +80,12 @@ enum Command {
 enum SensorAction {
     Install,
     Uninstall,
+    /// Bring an installed service to this version (desktop package).
+    #[command(hide = true)]
+    Upgrade,
+    /// Remove the service if there is one (desktop package).
+    #[command(hide = true)]
+    Cleanup,
     #[command(hide = true)]
     Serve,
 }
@@ -107,11 +118,20 @@ enum AgentAction {
         /// Show what would be done without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Called by the installer package after replacing the program.
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
+        packaged: bool,
+        /// With --packaged: this replaced an earlier version.
+        #[arg(long, hide = true, requires = "packaged")]
+        upgrade: bool,
     },
     /// Stop and remove the registered service.
     Uninstall {
         #[arg(long)]
         dry_run: bool,
+        /// Called by the installer package before removing the program.
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
+        packaged: bool,
     },
 }
 
@@ -183,6 +203,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     return sensors::install().map_err(|e| (e.exit_code() as u8, e.to_string()));
                 }
                 SensorAction::Uninstall => sensors::uninstall(),
+                SensorAction::Upgrade => sensors::upgrade(),
+                SensorAction::Cleanup => sensors::uninstall_if_present(),
                 SensorAction::Serve => sensors::dispatch(),
             }
             .map_err(|e| (EXIT_RUNTIME, e))
@@ -207,13 +229,31 @@ fn run(cli: Cli) -> Result<(), Failure> {
             logging::init_stderr();
             probe::run(cli.config, p)
         }
+        Some(Command::Update(u)) => update::run(cli.config, u),
     }
 }
 
 #[cfg(feature = "gui")]
 fn run_gui(config: Option<PathBuf>) -> Result<(), Failure> {
+    #[cfg(windows)]
+    drop_own_console();
     logging::init_stderr();
     flanager_ui::run(config).map_err(|e| (e.exit_code(), e.to_string()))
+}
+
+/// Windows before 11 24H2 ignores the manifest's console policy and opens a
+/// console window for the desktop app. Close it when nobody else uses it.
+#[cfg(all(windows, feature = "gui"))]
+fn drop_own_console() {
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer length is passed by the slice; both calls only
+    // affect this process's console attachment.
+    unsafe {
+        if GetConsoleProcessList(&mut ids) == 1 {
+            let _ = FreeConsole();
+        }
+    }
 }
 
 #[cfg(not(feature = "gui"))]
@@ -230,9 +270,15 @@ fn run_gui(_config: Option<PathBuf>) -> Result<(), Failure> {
 fn run_agent(a: AgentCmd) -> Result<(), Failure> {
     use flanager_agent::service;
     match a.action {
-        Some(AgentAction::Install { config, dry_run }) => {
+        Some(AgentAction::Install {
+            config,
+            dry_run,
+            packaged,
+            upgrade,
+        }) => {
             let config = config
                 .or(a.config)
+                .or_else(|| packaged.then(service::registered_config).flatten())
                 .unwrap_or_else(flanager_agent::config::default_path);
             let exe = std::env::current_exe()
                 .map_err(|e| (EXIT_RUNTIME, format!("cannot locate this executable: {e}")))?;
@@ -241,11 +287,19 @@ fn run_agent(a: AgentCmd) -> Result<(), Failure> {
                 exe: service::absolute(&exe),
                 dry_run,
             };
-            service::install(&opts).map_err(|e| (e.exit_code() as u8, e.to_string()))
+            if packaged {
+                service::install_packaged(&opts, upgrade)
+            } else {
+                service::install(&opts)
+            }
+            .map_err(|e| (e.exit_code() as u8, e.to_string()))
         }
-        Some(AgentAction::Uninstall { dry_run }) => {
-            service::uninstall(dry_run).map_err(|e| (e.exit_code() as u8, e.to_string()))
+        Some(AgentAction::Uninstall { dry_run, packaged }) => if packaged {
+            service::uninstall_packaged()
+        } else {
+            service::uninstall(dry_run)
         }
+        .map_err(|e| (e.exit_code() as u8, e.to_string())),
         None => {
             let path = a
                 .config

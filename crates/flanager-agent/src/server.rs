@@ -29,8 +29,8 @@ use flanager_collect::{Collector, kill_process};
 use flanager_proto::codec::{self, CodecError};
 use flanager_proto::ring::HistoryRing;
 use flanager_proto::{
-    ClientMsg, HostStaticInfo, PROTOCOL_VERSION, ServerMsg, SubscriptionMode, clamp_interval_ms,
-    error_code,
+    ClientMsg, HostStaticInfo, PROTOCOL_VERSION, ServerMsg, SubscriptionMode, UpdateReply,
+    clamp_interval_ms, error_code,
 };
 
 const SUMMARY_PERIOD: Duration = Duration::from_millis(1000);
@@ -83,6 +83,8 @@ pub struct Frame {
 pub struct Shared {
     info: HostStaticInfo,
     allow_actions: bool,
+    /// Handles updates sent by viewers; unset until the agent opts in.
+    updates: std::sync::OnceLock<Arc<crate::update::Receiver>>,
     ring: Mutex<HistoryRing>,
     /// Detail interval (ms) requested by each session in Detail mode.
     demand: Mutex<HashMap<u64, u32>>,
@@ -126,6 +128,11 @@ impl Shared {
         self.wake.notify_one();
     }
 
+    /// Tell viewers about, and handle, updates. Call before serving.
+    pub fn accept_updates(&self, receiver: crate::update::Receiver) {
+        let _ = self.updates.set(Arc::new(receiver));
+    }
+
     pub fn history(&self, max: usize) -> Vec<flanager_proto::HostSummary> {
         self.ring.lock().last_n(max)
     }
@@ -153,6 +160,7 @@ impl AgentCore {
         let shared = Arc::new(Shared {
             info: collector.static_info(),
             allow_actions,
+            updates: std::sync::OnceLock::new(),
             ring: Mutex::new(HistoryRing::new(ring_secs as usize)),
             demand: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
@@ -729,9 +737,12 @@ where
             return Ok(());
         }
     }
+    let mut host_info = shared.info.clone();
+    // Read for every session: a failed update may not restart the agent.
+    host_info.update = shared.updates.get().map(|u| u.describe());
     let welcome = ServerMsg::Welcome {
         protocol_version: PROTOCOL_VERSION,
-        host_info: shared.info.clone(),
+        host_info,
         allow_actions: shared.allow_actions,
     };
     send(&mut wr, &codec::encode_server(&welcome)?).await?;
@@ -750,6 +761,7 @@ where
     let mut detail_interval = Duration::from_millis(1000);
     let mut last_detail_sent: Option<Instant> = None;
     let mut scan = None;
+    let mut incoming: Option<crate::update::Incoming> = None;
     let mut last_client_msg = Instant::now();
     let mut silence_check = tokio::time::interval(Duration::from_secs(5));
 
@@ -825,6 +837,50 @@ where
                         };
                         send(&mut wr, &codec::encode_server(&reply)?).await?;
                     }
+                    ClientMsg::UpdateBegin { manifest, signature } => {
+                        // Drop a half-finished transfer first: it holds the
+                        // only slot.
+                        incoming = None;
+                        let begun = match shared.updates.get() {
+                            Some(u) => u.begin(&manifest, &signature),
+                            None => Err("this agent does not accept updates".into()),
+                        };
+                        let reply = begun.map(|i| {
+                            info!("{peer}: receiving update {}", i.version());
+                            let reply = UpdateReply::Send { asset: i.asset().name.clone(), size: i.asset().size };
+                            incoming = Some(i);
+                            reply
+                        });
+                        if let Err(e) = &reply {
+                            conn_info!("{peer}: update refused: {e}");
+                        }
+                        send(&mut wr, &codec::encode_server(&ServerMsg::Update(reply))?).await?;
+                    }
+                    ClientMsg::UpdateChunk(part) => {
+                        // Parts still in flight after a failure have no
+                        // transfer to go to and get no second answer.
+                        if let Some(i) = &mut incoming
+                            && let Err(e) = i.write(&part)
+                        {
+                            incoming = None;
+                            warn!("{peer}: update failed: {e}");
+                            send(&mut wr, &codec::encode_server(&ServerMsg::Update(Err(e)))?).await?;
+                        }
+                    }
+                    ClientMsg::UpdateFinish => {
+                        if let Some(i) = incoming.take() {
+                            let version = i.version().clone();
+                            let result = tokio::task::spawn_blocking(move || i.finish())
+                                .await
+                                .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+                            match &result {
+                                Ok(()) => info!("{peer}: installing update {version}"),
+                                Err(e) => warn!("{peer}: update to {version} failed: {e}"),
+                            }
+                            let reply = result.map(|()| UpdateReply::Installing);
+                            send(&mut wr, &codec::encode_server(&ServerMsg::Update(reply))?).await?;
+                        }
+                    }
                 }
             }
             result = async { scan.as_mut().unwrap().await }, if scan.is_some() => {
@@ -863,6 +919,11 @@ where
                 if last_client_msg.elapsed() > CLIENT_SILENCE_LIMIT {
                     info!("{peer}: no messages for {}s, closing", CLIENT_SILENCE_LIMIT.as_secs());
                     return Ok(());
+                }
+                if let Some(why) = incoming.as_ref().and_then(|i| i.overdue()) {
+                    incoming = None;
+                    warn!("{peer}: update failed: {why}");
+                    send(&mut wr, &codec::encode_server(&ServerMsg::Update(Err(why)))?).await?;
                 }
             }
         }

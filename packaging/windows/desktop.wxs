@@ -1,0 +1,60 @@
+<!-- Windows Installer package for the desktop app. Built by build.ps1. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="flanager" Manufacturer="flanager" Version="$(var.NumericVersion)"
+           UpgradeCode="3BFC23CB-BE02-417C-A902-D0A8973FCBD5" Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="flanager $(var.Version)" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of flanager is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Zi0MIX/flanager" />
+    <Icon Id="flanager.ico" SourceFile="$(var.Assets)\flanager.ico" />
+    <Property Id="ARPPRODUCTICON" Value="flanager.ico" />
+
+    <!-- Upgrades and removal use the directory chosen at first install. -->
+    <Property Id="INSTALLDIR">
+      <RegistrySearch Id="PreviousInstallDir" Root="HKLM" Key="SOFTWARE\flanager" Name="InstallDir"
+                      Type="raw" Bitness="always64" />
+    </Property>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="flanager" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLDIR" Id="DesktopProgram">
+        <File Id="DesktopExe" Name="flanager.exe" Source="$(var.Program)" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="flanager"
+                    WorkingDirectory="INSTALLDIR" Icon="flanager.ico" Advertise="no" />
+        </File>
+      </Component>
+      <Component Directory="INSTALLDIR" Id="DesktopMarker">
+        <File Name="flanager.package" Source="$(var.Marker)" KeyPath="yes" />
+      </Component>
+      <!-- Shared with the agent package: same GUID, reference counted. -->
+      <Component Directory="INSTALLDIR" Id="InstallDirRecord" Guid="6091B16F-4BA9-44CB-B902-C5C0DA511428">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\flanager" Name="InstallDir" Value="[INSTALLDIR]"
+                       Type="string" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- The optional sensor service runs its own copy of the program. Its
+         state never decides whether the desktop app installs. WixQuietExec
+         needs no console and logs the program's output. -->
+    <SetProperty Id="UpgradeSensors" Before="UpgradeSensors" Sequence="execute"
+                 Value="&quot;[INSTALLDIR]flanager.exe&quot; sensors upgrade" />
+    <CustomAction Id="UpgradeSensors" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="RemoveSensors" Before="RemoveSensors" Sequence="execute"
+                 Value="&quot;[INSTALLDIR]flanager.exe&quot; sensors cleanup" />
+    <CustomAction Id="RemoveSensors" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UpgradeSensors" Before="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveSensors" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

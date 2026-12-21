@@ -9,6 +9,7 @@ use tracing::info;
 pub mod config;
 pub mod server;
 pub mod service;
+pub mod update;
 
 pub use config::{AgentConfig, ConfigError};
 
@@ -84,6 +85,8 @@ fn run_with_ready(
         });
         let mut core =
             server::AgentCore::start(Box::new(collector), cfg.ring_buffer_secs, cfg.allow_actions);
+        core.shared
+            .accept_updates(update::Receiver::system(cfg.allow_updates));
         info!(
             "flanager agent {} serving {} on {} (actions {})",
             env!("CARGO_PKG_VERSION"),

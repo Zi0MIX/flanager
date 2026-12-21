@@ -18,6 +18,37 @@ match each machine's role.
 **Mutual exclusion on Windows:** Do not install `flanager-sensors` on a machine
 that already runs `flanager-agent`. Only one Ryzen reader may poll a host.
 
+### Packages or plain binaries
+
+Prefer the packages. They register and restart the service on their own, and
+only packaged installations can be updated from the desktop app (section 7).
+
+| Platform | Desktop | Agent |
+|---|---|---|
+| Windows | `flanager-v<version>-windows-x86_64.msi` | `flanager-agent-v<version>-windows-x86_64.msi` |
+| Debian, Ubuntu | `flanager-v<version>-linux-x86_64.deb` | `flanager-agent-v<version>-linux-x86_64.deb` |
+| Fedora, RHEL, openSUSE | `flanager-v<version>-linux-x86_64.rpm` | `flanager-agent-v<version>-linux-x86_64.rpm` |
+
+```sh
+sudo apt install ./flanager-agent-v<version>-linux-x86_64.deb   # Debian, Ubuntu
+sudo dnf install ./flanager-agent-v<version>-linux-x86_64.rpm   # Fedora
+msiexec /i flanager-agent-v<version>-windows-x86_64.msi /qn     # Windows, elevated
+```
+
+- Programs go to `/usr/bin` or `C:\Program Files\flanager`.
+- With a valid `agent.toml` and certificates already in place (sections 3 and
+  4), installing the agent package also starts the service. Otherwise finish
+  the configuration and run `flanager-agent agent install`.
+- Moving from a hand-copied binary: install the package over it. The service
+  switches to the packaged program; then delete the old copy, on Linux usually
+  `/usr/local/bin/flanager-agent`, which would otherwise shadow the new one.
+- The packages carry no Authenticode or repository signature. Windows
+  SmartScreen warns about a downloaded MSI, and `rpm`/`dnf` may need
+  `--nosignature`/`--no-gpgchecks`. Check a first download against
+  `SHA256SUMS` from the release. Later updates are checked by flanager itself.
+- Removing a package stops and unregisters the service but keeps the
+  configuration and certificates.
+
 ## 2. Create certificates (PKI)
 
 Run these commands once on a trusted machine. Keep `ca.key` on that machine
@@ -75,6 +106,8 @@ changing them):
 - `full_process_visibility = true` — grants `CAP_DAC_READ_SEARCH` (allows
   reading any file) so other users' per-process disk I/O and GPU usage appear.
 - `allow_actions = true` — grants `CAP_KILL` for remote process termination.
+- `allow_updates = true` — lets viewers install newer signed releases (section
+  7). Needs the deb or rpm package.
 
 The installer creates a `flanager` system user, restricts `node.key` to
 `root:flanager`, caps the service at 256 MiB RAM / 64 tasks / 50% CPU, and
@@ -169,7 +202,8 @@ Special cases:
 ### Linux restricted RAPL powercap counters
 
 Only needed when `/sys/class/powercap` energy files are root-only. Requires
-`/usr/local/bin/flanager-agent` (or `flanager`) owned by root.
+`flanager-agent` (or `flanager`) owned by root; set its path in
+`flanager-sensors.service` (`/usr/bin/flanager-agent` when packaged).
 
 ```sh
 sudo groupadd --system -f flanager-sensors
@@ -181,12 +215,62 @@ sudo systemctl enable --now flanager-sensors.socket
 
 Restart the agent or sign in again to pick up the group membership.
 
-## 7. Upgrade and rollback
+## 7. Update, upgrade and rollback
+
+### From the desktop app
+
+The app looks for a release at startup and once a day, and never installs one
+without a click. **Updates** in the top bar opens the dialog; `flanager update
+check` and `flanager update agents [--host <id>]` do the same for agents from a
+terminal.
+
+- **This computer**: needs the desktop package. The system asks for
+  administrator approval, then the window closes and reopens. An agent package
+  on the same machine is updated along with it.
+- **Agents**: need the agent package and `allow_updates = true` in
+  `agent.toml`. The app sends the package over the existing mTLS connection, so
+  agents need no internet access. Agents update one at a time and stop at the
+  first failure. If the new version does not start, the machine returns to the
+  previous one and reports why.
+- Agents of version 0.1 cannot update themselves. Install the package on them
+  once, and add `allow_updates` only afterwards: 0.1 rejects unknown settings.
+
+Settings in `flanager.toml`:
+
+```toml
+[updates]
+check = true      # false: only look when you press "Check now"
+source = ""       # empty: the official GitHub releases
+```
+
+`source` may be an `https://` address or an absolute directory, such as a
+network share, that holds the files of one release including `release.json` and
+`release.json.sig`. It need not be trusted.
+
+What protects an update:
+
+- `release.json` lists the SHA-256 of every package and is signed with the
+  project's Ed25519 key when a release is built. Viewers, agents and the privileged
+  installer each verify it against the key built into the program. Changing a
+  published release, a mirror, a viewer or the network traffic is not enough to
+  install anything else. The signature vouches for the project's GitHub account:
+  someone who can push to its `main` branch can release an update.
+- Only versions newer than the installed one are accepted, so a genuine but
+  old release cannot be used to bring back a fixed bug.
+- `allow_updates` lets every client certificate of the fleet CA choose when to
+  install a genuine newer release, not what to install.
+
+Look for problems in `journalctl -u flanager-update` (Linux) or
+`C:\Program Files\flanager\updates\install.log` (Windows).
+
+### By hand
+
+Install the newer package over the old one, or for plain binaries:
 
 1. Back up the existing binary before replacing it.
 2. Preserve existing `agent.toml`, `flanager.toml`, certificates,
    `allow_actions`, `docker_endpoint`, and firewall rules.
-3. On Windows hosts using `flanager-sensors`, run `flanager.exe sensors
+3. On Windows hosts using `flanager-sensors` without the MSI, run `flanager.exe sensors
    uninstall` before replacing the binary and running `sensors install`.
 4. Upgrade one host at a time and run `flanager probe` from a viewer after each
    restart before moving to the next host.
