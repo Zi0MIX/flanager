@@ -29,6 +29,7 @@ jobs:
   version:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       version: ${{ steps.pick.outputs.version }}
     steps:
@@ -50,6 +51,7 @@ jobs:
   # dependencies are cached until Rust or Cargo.lock changes.
   minimum-rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.90.0 --profile minimal && rustup default 1.90.0
@@ -71,6 +73,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -94,6 +97,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup default stable
@@ -118,6 +122,7 @@ jobs:
           - { component: desktop, name: flanager, features: "" }
           - { component: agent, name: flanager-agent, features: --no-default-features }
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PROGRAM: dist/${{ matrix.name }}-v${{ needs.version.outputs.version }}-windows-x86_64.exe
@@ -155,13 +160,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $program = @{ ${{ matrix.component }} = $env:PROGRAM }
           ./packaging/windows/build.ps1 -Version $env:VERSION -Out dist -Wix $wix @program
+      # Without /norestart, a file that is still being scanned makes Windows
+      # Installer reboot the runner. 3010 reports that case.
       - name: Install and remove the desktop app
         if: matrix.component == 'desktop'
+        timeout-minutes: 3
         run: |
           foreach ($action in '/i', '/x') {
             $msi = (Resolve-Path dist/*.msi).Path
-            $p = Start-Process msiexec -ArgumentList "$action `"$msi`" /qn /l*v msi.log" -Wait -PassThru
-            if ($p.ExitCode -ne 0) { Get-Content msi.log; throw "msiexec ${action}: $($p.ExitCode)" }
+            $p = Start-Process msiexec -ArgumentList "$action `"$msi`" /qn /norestart /l*v msi.log" -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { Get-Content msi.log; throw "msiexec ${action}: $($p.ExitCode)" }
           }
       # The unattended installation from INSTALL.md, then a real connection.
       - name: Install, probe and remove the agent
@@ -180,6 +188,7 @@ jobs:
           - { component: desktop, name: flanager, features: "" }
           - { component: agent, name: flanager-agent, features: --no-default-features }
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PROGRAM: dist/${{ matrix.name }}-v${{ needs.version.outputs.version }}-linux-x86_64
@@ -247,6 +256,7 @@ jobs:
     needs: [version, minimum-rust, lint, test, windows, linux]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -282,6 +292,7 @@ jobs:
     needs: [version, sign]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
