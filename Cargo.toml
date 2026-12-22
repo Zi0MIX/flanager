@@ -40,6 +40,7 @@ ring = "0.17"
 semver = { version = "1", features = ["serde"] }
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+# Unlike "fat" with one codegen unit, this uses every core of the build machine.
+# It costs about 2 MB.
+lto = "thin"
 strip = true

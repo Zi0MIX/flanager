@@ -29,23 +29,27 @@ only packaged installations can be updated from the desktop app (section 7).
 | Debian, Ubuntu | `flanager-v<version>-linux-x86_64.deb` | `flanager-agent-v<version>-linux-x86_64.deb` |
 | Fedora, RHEL, openSUSE | `flanager-v<version>-linux-x86_64.rpm` | `flanager-agent-v<version>-linux-x86_64.rpm` |
 
+All of them install unattended; sections 3 to 5 have the complete commands. To
+download the newest one, with the GitHub CLI:
+
 ```sh
-sudo apt install ./flanager-agent-v<version>-linux-x86_64.deb   # Debian, Ubuntu
-sudo dnf install ./flanager-agent-v<version>-linux-x86_64.rpm   # Fedora
-msiexec /i flanager-agent-v<version>-windows-x86_64.msi /qn     # Windows, elevated
+gh release download --repo Zi0MIX/flanager --pattern SHA256SUMS \
+    --pattern 'flanager-agent-*-linux-x86_64.deb'    # or .rpm, or windows-x86_64.msi
+sha256sum --check --ignore-missing SHA256SUMS         # Windows: Get-FileHash
 ```
 
 - Programs go to `/usr/bin` or `C:\Program Files\flanager`.
-- With a valid `agent.toml` and certificates already in place (sections 3 and
-  4), installing the agent package also starts the service. Otherwise finish
-  the configuration and run `flanager-agent agent install`.
+- An agent package without a configuration only installs the program. The
+  service starts with `flanager-agent agent install`, which can be repeated at
+  any time, prints what is wrong and returns an exit code (section 8).
 - Moving from a hand-copied binary: install the package over it. The service
   switches to the packaged program; then delete the old copy, on Linux usually
   `/usr/local/bin/flanager-agent`, which would otherwise shadow the new one.
 - The packages carry no Authenticode or repository signature. Windows
-  SmartScreen warns about a downloaded MSI, and `rpm`/`dnf` may need
-  `--nosignature`/`--no-gpgchecks`. Check a first download against
-  `SHA256SUMS` from the release. Later updates are checked by flanager itself.
+  SmartScreen warns when someone opens a downloaded MSI, though not when
+  `msiexec` runs it, and some `rpm`/`dnf` setups need
+  `--nosignature`/`--no-gpgchecks`. Later updates are checked by flanager
+  itself.
 - Removing a package stops and unregisters the service but keeps the
   configuration and certificates.
 
@@ -82,21 +86,35 @@ Rules:
 **Warnings:**
 - `agent install` rejects config or certificate files writable or owned by any
   user other than `root`.
-- If the binary sits in a user-writable directory, `agent install` copies it to
-  `/usr/local/lib/flanager`.
 - `agent install` does not modify `firewalld` or `ufw`. Open TCP 9420 manually
   and restrict it to trusted viewer IPs when possible.
 
+With the package and the host's `pki/<host-id>` files in the current directory:
+
 ```sh
-sudo install -m 755 flanager-agent /usr/local/bin/flanager-agent
+id=<host-id>
+sudo apt-get install -y ./flanager-agent-v*-linux-x86_64.deb   # Debian, Ubuntu
+sudo dnf install -y ./flanager-agent-v*-linux-x86_64.rpm       # Fedora, RHEL
 sudo install -d -m 755 /etc/flanager
-sudo install -m 644 pki/<host-id>/node.crt pki/ca.crt /etc/flanager/
-sudo install -m 600 pki/<host-id>/node.key /etc/flanager/
-sudo install -m 644 examples/agent.toml /etc/flanager/agent.toml
-# Edit /etc/flanager/agent.toml: set host_id = "<host-id>"
-sudo flanager-agent agent install --dry-run
+sudo install -m 644 pki/ca.crt pki/$id/node.crt /etc/flanager/
+sudo install -m 600 pki/$id/node.key /etc/flanager/
+sudo tee /etc/flanager/agent.toml >/dev/null <<EOF
+[agent]
+host_id = "$id"
+
+[tls]
+ca_cert = "ca.crt"
+server_cert = "node.crt"
+server_key = "node.key"
+EOF
 sudo flanager-agent agent install
 ```
+
+`agent install --dry-run` shows what it would do. `examples/agent.toml`
+describes every setting. A plain binary works the same way after `sudo install
+-m 755 flanager-agent /usr/local/bin/`, but cannot be updated from the desktop
+app. From a user-writable directory, `agent install` copies it to
+`/usr/local/lib/flanager`.
 
 Optional settings in `/etc/flanager/agent.toml` (re-run `agent install` after
 changing them):
@@ -121,25 +139,42 @@ the service is inactive, the uninstaller keeps the unit and binary; inspect
 ## 4. Install a Windows agent
 
 **Warnings:**
-- Do not run `agent install` from `Downloads`, `%TEMP%`, or any user-writable
-  folder. The installer inspects explicit and inherited ACLs and rejects files
-  or directories owned by or writable by non-administrators (owners must be
-  `SYSTEM`, `Administrators`, or `TrustedInstaller`).
+- `agent install` rejects files and directories owned by or writable by
+  non-administrators (owners must be `SYSTEM`, `Administrators`, or
+  `TrustedInstaller`), including inherited ACLs. Do not run a plain binary from
+  `Downloads` or `%TEMP%`.
+- `msiexec` returns at once and prints nothing, also on failure. Wait for it and
+  check its exit code as below: `0` is success, `3010` success after a restart.
 - If running an automated PowerShell script remotely, invoke PowerShell with
   `-ExecutionPolicy Bypass`.
 
-From an elevated PowerShell prompt:
+From an elevated PowerShell prompt or SSH session, with the package and the
+host's `pki\<host-id>` files in the current directory:
 
 ```powershell
-New-Item -ItemType Directory -Force "C:\Program Files\flanager" | Out-Null
-New-Item -ItemType Directory -Force "C:\ProgramData\flanager" | Out-Null
-Copy-Item flanager-agent.exe "C:\Program Files\flanager\flanager-agent.exe"
-Copy-Item pki\<host-id>\node.crt, pki\<host-id>\node.key, pki\ca.crt "C:\ProgramData\flanager\"
-Copy-Item examples\agent.toml "C:\ProgramData\flanager\agent.toml"
-# Edit C:\ProgramData\flanager\agent.toml: set host_id = "<host-id>"
-& "C:\Program Files\flanager\flanager-agent.exe" agent install --dry-run
+$id = "<host-id>"
+$dir = "C:\ProgramData\flanager"
+$msi = (Resolve-Path flanager-agent-v*-windows-x86_64.msi).Path
+$log = "$env:TEMP\flanager-msi.log"
+$p = Start-Process msiexec -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /norestart /l*v `"$log`""
+if ($p.ExitCode -notin 0, 3010) { throw "msiexec failed: $($p.ExitCode), see $log" }
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item pki\ca.crt, pki\$id\node.crt, pki\$id\node.key $dir
+@"
+[agent]
+host_id = "$id"
+
+[tls]
+ca_cert = "ca.crt"
+server_cert = "node.crt"
+server_key = "node.key"
+"@ | Set-Content -Encoding ascii "$dir\agent.toml"
 & "C:\Program Files\flanager\flanager-agent.exe" agent install
 ```
+
+A plain binary works the same way after copying it to
+`C:\Program Files\flanager\flanager-agent.exe`, but cannot be updated from the
+desktop app.
 
 This registers the `flanager-agent` LocalSystem service (512 MiB / 50% CPU job
 limit), restricts `node.key` and `C:\ProgramData\flanager`, adds the `flanager
@@ -153,8 +188,9 @@ Defender Firewall for any remaining `flanager agent` rule.
 
 ## 5. Install the desktop viewer
 
-Place the `flanager` binary in a stable directory (not a versioned Downloads
-folder) and create a Start Menu or desktop launcher pointing to it.
+Install the desktop package as in sections 3 and 4 (`flanager-v*` instead of
+`flanager-agent-v*`). It adds a Start menu or application menu entry. A plain
+binary belongs in a stable directory, with a launcher you create yourself.
 
 1. Create the config directory and `certs/` subdirectory:
    - Windows: `%APPDATA%\flanager\certs\`

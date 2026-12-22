@@ -35,7 +35,9 @@ Other key files:
 - `.cargo/config.toml` — enables `+crt-static` on `x86_64-pc-windows-msvc`.
 - `.github/workflows/release.yml` — authoritative CI checks and release build
   steps.
-- `packaging/` — WiX sources for the MSIs, nfpm configuration for deb and rpm.
+- `packaging/` — WiX sources for the MSIs, nfpm configuration for deb and rpm,
+  and `smoke.sh`/`smoke.ps1`, which CI uses to install, probe and remove the
+  agent. They follow INSTALL.md sections 3 and 4; change both together.
 - `examples/` — shipped config and systemd templates (validated by unit tests).
 
 ## Build, lint, and test
@@ -44,12 +46,10 @@ Run the same checks CI enforces:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --features flanager-update/release-tool --all-targets --locked -- -D warnings
+cargo test --workspace --features flanager-update/release-tool --locked
 cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
 cargo test -p flanager-cli --no-default-features --locked
-cargo clippy -p flanager-update --all-features --all-targets --locked -- -D warnings
-cargo test -p flanager-update --all-features --locked
 ```
 
 Release binaries:
@@ -89,6 +89,8 @@ Nothing else is needed, and there is no step to stop a bad build from going out,
 so keep unfinished work on another branch. Other branches and pull requests are
 only tested; a manual run of the workflow also builds the packages.
 
+- **Duration**: a release should take under 10 minutes. Tests and builds run in
+  parallel jobs with cached dependencies; keep new work out of the slowest one.
 - **Version**: CI takes the version in `Cargo.toml` if it is newer than every
   release tag, otherwise the last release with the patch number raised. Edit it
   only to raise the minor or major version, always as plain `x.y.z`.

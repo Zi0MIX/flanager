@@ -18,6 +18,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Neither helps a build that starts from a clean checkout, and both make
+  # linking and caching slower.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   # The version in Cargo.toml if it is newer than every release, otherwise the
@@ -42,14 +46,27 @@ jobs:
           echo "Building $version (last release: ${latest:-none})"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  # Tests and builds run side by side; `sign` waits for all of them. Compiled
+  # dependencies are cached until Rust or Cargo.lock changes.
   minimum-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install 1.90.0 --profile minimal
-      - run: cargo +1.90.0 check --locked --workspace --all-targets
+      - run: rustup toolchain install 1.90.0 --profile minimal && rustup default 1.90.0
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: minimum-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - run: cargo check --locked --workspace --all-targets
 
-  test:
+  # `release-tool` adds the signing tool, which nothing else builds.
+  lint:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -58,105 +75,149 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: rustup default stable
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: lint-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --features flanager-update/release-tool --all-targets --locked -- -D warnings
       - run: cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
-      - run: cargo test -p flanager-cli --no-default-features --locked
-      # Adds the signing tool, which nothing above builds.
-      - run: cargo clippy -p flanager-update --all-features --all-targets --locked -- -D warnings
-      - run: cargo test -p flanager-update --all-features --locked
 
-  windows:
-    needs: [version, test, minimum-rust]
-    runs-on: windows-latest
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      BUILD_NAME: v${{ needs.version.outputs.version }}
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup default stable
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: test-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+      - run: cargo test --workspace --features flanager-update/release-tool --locked
+      - run: cargo test -p flanager-cli --no-default-features --locked
+
+  windows:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { component: desktop, name: flanager, features: "" }
+          - { component: agent, name: flanager-agent, features: --no-default-features }
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PROGRAM: dist/${{ matrix.name }}-v${{ needs.version.outputs.version }}-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup default stable
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: windows-${{ matrix.component }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
       - name: Set the version
         shell: bash
         run: |
           sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
       # .cargo/config.toml links the C runtime statically.
-      - name: Build flanager
-        run: cargo build --release --locked -p flanager-cli
-      - name: Stage flanager
+      - name: Build
         shell: bash
-        run: mkdir -p dist && cp target/release/flanager.exe "dist/flanager-${BUILD_NAME}-windows-x86_64.exe"
-      - name: Build flanager-agent (headless)
-        run: cargo build --release --locked -p flanager-cli --no-default-features
-      - name: Stage flanager-agent
-        shell: bash
-        run: cp target/release/flanager.exe "dist/flanager-agent-${BUILD_NAME}-windows-x86_64.exe"
-      - name: Build MSI packages
+        run: |
+          cargo build --release --locked -p flanager-cli ${{ matrix.features }}
+          mkdir -p dist && cp target/release/flanager.exe "$PROGRAM"
+          "$PROGRAM" --version
+      - name: Build the MSI
         run: |
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$env:RUNNER_TEMP\wix\wix.exe" extension add --global WixToolset.Util.wixext/5.0.2
+          $wix = "$env:RUNNER_TEMP\wix\wix.exe"
+          & $wix extension add --global WixToolset.Util.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          ./packaging/windows/build.ps1 -Version $env:VERSION -Out dist -Wix "$env:RUNNER_TEMP\wix\wix.exe" `
-            -Desktop "dist/flanager-$env:BUILD_NAME-windows-x86_64.exe" `
-            -Agent "dist/flanager-agent-$env:BUILD_NAME-windows-x86_64.exe"
-      - name: Install and remove both packages
+          $program = @{ ${{ matrix.component }} = $env:PROGRAM }
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Out dist -Wix $wix @program
+      - name: Install and remove the desktop app
+        if: matrix.component == 'desktop'
         run: |
-          foreach ($msi in Get-ChildItem dist/*.msi) {
-            foreach ($action in '/i', '/x') {
-              $p = Start-Process msiexec -ArgumentList $action, "`"$($msi.FullName)`"", '/qn', '/l*v', 'msi.log' -Wait -PassThru
-              if ($p.ExitCode -ne 0) { Get-Content msi.log; throw "msiexec $action $($msi.Name): $($p.ExitCode)" }
-            }
+          foreach ($action in '/i', '/x') {
+            $msi = (Resolve-Path dist/*.msi).Path
+            $p = Start-Process msiexec -ArgumentList "$action `"$msi`" /qn /l*v msi.log" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content msi.log; throw "msiexec ${action}: $($p.ExitCode)" }
           }
-      - name: Smoke test staged desktop and headless binaries
-        shell: bash
-        run: |
-          for binary in dist/flanager-*-windows-x86_64.exe; do
-            "$binary" --version
-          done
+      # The unattended installation from INSTALL.md, then a real connection.
+      - name: Install, probe and remove the agent
+        if: matrix.component == 'agent'
+        run: packaging/windows/smoke.ps1 -Program $env:PROGRAM -Msi (Resolve-Path dist/*.msi).Path
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: windows
+          name: windows-${{ matrix.component }}
           path: dist/*
 
   linux:
-    needs: [version, test, minimum-rust]
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { component: desktop, name: flanager, features: "" }
+          - { component: agent, name: flanager-agent, features: --no-default-features }
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      BUILD_NAME: v${{ needs.version.outputs.version }}
+      PROGRAM: dist/${{ matrix.name }}-v${{ needs.version.outputs.version }}-linux-x86_64
       # glibc baseline; NVML is loaded at runtime, so a static musl build is
       # not an option.
       TARGET: x86_64-unknown-linux-gnu.2.28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup default stable
+      - id: rust
+        shell: bash
+        run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: linux-${{ matrix.component }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
       - name: Set the version
         shell: bash
         run: |
           sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.12"
       - name: Install zig and cargo-zigbuild
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/python" -m pip install ziglang==0.13.0
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.13.0 cargo-zigbuild==0.25.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild --version 0.25.1
-      - name: Build flanager
-        run: cargo zigbuild --release --locked -p flanager-cli --target "$TARGET"
-      - name: Stage flanager
-        run: mkdir -p dist && cp target/x86_64-unknown-linux-gnu/release/flanager "dist/flanager-${BUILD_NAME}-linux-x86_64"
-      - name: Build flanager-agent (headless)
-        run: cargo zigbuild --release --locked -p flanager-cli --no-default-features --target "$TARGET"
-      - name: Stage flanager-agent
-        run: cp target/x86_64-unknown-linux-gnu/release/flanager "dist/flanager-agent-${BUILD_NAME}-linux-x86_64"
-      - name: Check size budget (agent < 15 MB)
+      - name: Build
         run: |
-          size=$(stat -c %s "dist/flanager-agent-${BUILD_NAME}-linux-x86_64")
+          cargo zigbuild --release --locked -p flanager-cli --target "$TARGET" ${{ matrix.features }}
+          mkdir -p dist && cp target/x86_64-unknown-linux-gnu/release/flanager "$PROGRAM"
+          "$PROGRAM" --version
+      - name: Check size budget (agent < 15 MB)
+        if: matrix.component == 'agent'
+        run: |
+          size=$(stat -c %s "$PROGRAM")
           echo "flanager-agent: $size bytes"
           test "$size" -lt 15000000
       - name: Build deb and rpm packages
@@ -168,27 +229,22 @@ jobs:
           echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c
           mkdir "$RUNNER_TEMP/nfpm" && tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
           PATH="$RUNNER_TEMP/nfpm:$PATH"
-          sh packaging/linux/build.sh "$VERSION" desktop "dist/flanager-${BUILD_NAME}-linux-x86_64" dist
-          sh packaging/linux/build.sh "$VERSION" agent "dist/flanager-agent-${BUILD_NAME}-linux-x86_64" dist
-      - name: Install and remove both deb packages
-        run: |
-          sudo dpkg -i dist/*.deb
-          flanager --version && flanager-agent --version
-          sudo dpkg -r flanager flanager-agent
-      - name: Smoke test staged desktop and headless binaries
-        shell: bash
-        run: |
-          for binary in dist/flanager-*-linux-x86_64; do
-            "$binary" --version
-          done
+          sh packaging/linux/build.sh "$VERSION" "${{ matrix.component }}" "$PROGRAM" dist
+      - name: Install and remove the desktop app
+        if: matrix.component == 'desktop'
+        run: sudo dpkg -i dist/*.deb && flanager --version && sudo dpkg -r flanager
+      # The unattended installation from INSTALL.md, then a real connection.
+      - name: Install, probe and remove the agent
+        if: matrix.component == 'agent'
+        run: sh packaging/linux/smoke.sh "$PROGRAM" dist/*.deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: linux
+          name: linux-${{ matrix.component }}
           path: dist/*
 
   # The only job that sees the signing key. It cannot change the repository.
   sign:
-    needs: [version, windows, linux]
+    needs: [version, minimum-rust, lint, test, windows, linux]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
