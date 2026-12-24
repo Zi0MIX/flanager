@@ -14,8 +14,11 @@ machines.
   on-demand blocker inspection (**Find blockers**) to show wait chains, open
   handles, file locks, tracers, and pidfds.
 - **Authenticated peer-to-peer monitoring**: mutually authenticated TLS 1.3
-  between viewers and small per-host agents, with LAN-first / Tailscale-second
-  endpoint failover and opt-in remote process termination (`allow_actions`).
+  between viewers and small per-host agents, with opt-in remote process
+  termination (`allow_actions`).
+- **Hosts are known by ID, not by address**: viewers find each agent on the
+  local network by its host ID and remember its VPN addresses, so a new DHCP
+  address needs no change. Fixed addresses are optional.
 - **Signed updates**: the desktop app updates itself and, where an agent allows
   it, the agents it monitors. Releases are accepted only with the project's
   signature, whatever server they come from.
@@ -105,7 +108,9 @@ Configuration templates live in [`examples/`](examples/):
   marked *unattributed*. Run `flanager-agent` inside the distro to see guest
   processes.
 - AMD GPUs and Intel GPUs on Linux have not been tested on real hardware.
-  NVIDIA (NVML, Windows) and Intel on Windows (PDH) have.
+  NVIDIA, and Intel on Windows, have.
+- On Windows, GPU power in watts is shown for NVIDIA cards only; Windows itself
+  reports it as a percentage of a limit it does not name.
 - System-tray minimization is not implemented.
 
 ## Building and development

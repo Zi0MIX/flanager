@@ -52,6 +52,9 @@ enum Command {
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[command(hide = true)]
     RyzenWorker,
+    /// Read NVIDIA GPUs for a parent flanager process.
+    #[command(hide = true, name = flanager_collect::gpu::worker::COMMAND)]
+    GpuWorker,
     /// Create the fleet CA and node certificates (Ed25519).
     #[command(subcommand)]
     Keygen(KeygenCmd),
@@ -188,6 +191,7 @@ fn main() -> ExitCode {
 type Failure = (u8, String);
 
 fn run(cli: Cli) -> Result<(), Failure> {
+    flanager_collect::enable_helpers();
     match cli.command {
         None => run_gui(cli.config),
         Some(Command::Agent(a)) => run_agent(a),
@@ -219,6 +223,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             );
             (EXIT_RUNTIME, e)
         }),
+        Some(Command::GpuWorker) => {
+            flanager_collect::gpu::worker::serve().map_err(|e| (EXIT_RUNTIME, e))
+        }
         Some(Command::Keygen(k)) => run_keygen(k),
         Some(Command::ImportFleet {
             input,

@@ -1,8 +1,11 @@
 //! NVIDIA GPUs through NVML (`nvml.dll` / `libnvidia-ml.so`), loaded at
 //! runtime with `nvml-wrapper`.
 //!
-//! A host without the NVIDIA driver gets `None` from [`Nvml::try_load`]; a
-//! failed initialization is remembered process-wide and never retried.
+//! [`Nvml`] itself only runs inside the worker process (see
+//! [`super::worker`]): the library can crash its host while the driver is
+//! being replaced. The parent gets plain [`RawDevice`] readings and applies
+//! the attribution rule with [`attribute`].
+//!
 //! Individual queries a device does not support are disabled after their
 //! first `NotSupported` answer, and every missing value stays `None`.
 //!
@@ -14,17 +17,13 @@
 //!   unavailable, so per-process VRAM is `None` there (never `0`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use flanager_proto::types::GpuStats;
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::struct_wrappers::device::ProcessInfo;
-
-/// Set once NVML failed to initialize; later `try_load` calls return `None`
-/// without touching the library again.
-static INIT_FAILED: AtomicBool = AtomicBool::new(false);
+use serde::{Deserialize, Serialize};
 
 /// Per-process GPU usage, merged over all NVIDIA devices.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -47,8 +46,51 @@ pub struct NvmlSample {
     pub processes: HashMap<u32, ProcGpu>,
 }
 
+/// What identifies a device, read once when NVML loads.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    /// PCI bus id as NVML reports it (`00000000:01:00.0`).
+    pub bus_id: Option<String>,
+    /// What 100% means in Windows' own power reading. Not read elsewhere.
+    pub power_limit_watts: Option<f32>,
+}
+
+/// The cheap background reading of one device.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quick {
+    pub util_pct: Option<f32>,
+    /// Dedicated memory `(used, total)`.
+    pub memory: Option<(u64, u64)>,
+}
+
+/// One device's full reading, before attribution.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct RawDevice {
+    pub(super) stats: GpuStats,
+    procs: DeviceProcs,
+}
+
+impl RawDevice {
+    /// A device that has not been read yet.
+    pub(super) fn unread(info: &DeviceInfo) -> Self {
+        Self {
+            stats: GpuStats {
+                name: info.name.clone(),
+                ..Default::default()
+            },
+            procs: DeviceProcs::default(),
+        }
+    }
+}
+
+/// Every device that was asked failed in a way that is not "unsupported":
+/// the driver under this NVML instance is gone or was replaced.
+#[derive(Debug)]
+pub(super) struct DriverLost;
+
 /// One device's per-process view, before merging across devices.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DeviceProcs {
     /// pid -> (SM utilization used for attribution, displayed utilization).
     util: Option<HashMap<u32, (f32, f32)>>,
@@ -58,12 +100,7 @@ struct DeviceProcs {
 
 #[derive(Debug)]
 struct DeviceState {
-    name: String,
-    /// PCI bus id as NVML reports it (`00000000:01:00.0`).
-    bus_id: Option<String>,
-    /// A display is attached to or driven by this GPU, so it never powers
-    /// down and polling it costs nothing extra. Refreshed on detail samples.
-    drives_display: bool,
+    info: DeviceInfo,
     /// Newest `nvmlDeviceGetProcessUtilization` sample timestamp seen.
     last_seen_ts: u64,
     proc_util_ok: bool,
@@ -73,202 +110,176 @@ struct DeviceState {
     power_ok: bool,
 }
 
-pub struct Nvml {
+pub(super) struct Nvml {
     nvml: nvml_wrapper::Nvml,
     devices: Vec<DeviceState>,
 }
 
-impl std::fmt::Debug for Nvml {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Nvml")
-            .field("devices", &self.devices)
-            .finish()
-    }
-}
-
 impl Nvml {
-    /// Load and initialize NVML. Returns `None` (and never tries again in this
-    /// process) when the library is missing, the driver is not loaded, or no
-    /// NVIDIA device is present.
-    pub fn try_load() -> Option<Self> {
-        if INIT_FAILED.load(Ordering::Relaxed) {
-            return None;
-        }
-        let loaded = Self::init();
-        if loaded.is_none() {
-            INIT_FAILED.store(true, Ordering::Relaxed);
-        }
-        loaded
-    }
-
-    fn init() -> Option<Self> {
-        let nvml = match load() {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::debug!("NVML unavailable: {e}");
-                return None;
-            }
-        };
-        let count = nvml.device_count().ok()?;
+    /// Load and initialize NVML, or say why there is nothing to read.
+    pub fn load() -> Result<Self, String> {
+        let nvml = load().map_err(|e| e.to_string())?;
+        let count = nvml.device_count().map_err(|e| e.to_string())?;
         let devices: Vec<DeviceState> = (0..count)
-            .map(|i| DeviceState {
-                name: nvml
-                    .device_by_index(i)
-                    .and_then(|d| d.name())
-                    .unwrap_or_else(|_| format!("NVIDIA GPU {i}")),
-                bus_id: nvml
-                    .device_by_index(i)
-                    .and_then(|d| d.pci_info())
-                    .ok()
-                    .map(|p| p.bus_id),
-                drives_display: nvml.device_by_index(i).is_ok_and(|d| drives_display(&d)),
-                last_seen_ts: 0,
-                proc_util_ok: true,
-                compute_ok: true,
-                graphics_ok: true,
-                temp_ok: true,
-                power_ok: true,
+            .map(|i| {
+                let dev = nvml.device_by_index(i);
+                let dev = dev.as_ref().ok();
+                DeviceState {
+                    info: DeviceInfo {
+                        name: dev
+                            .and_then(|d| d.name().ok())
+                            .unwrap_or_else(|| format!("NVIDIA GPU {i}")),
+                        bus_id: dev.and_then(|d| d.pci_info().ok()).map(|p| p.bus_id),
+                        power_limit_watts: dev.filter(|_| cfg!(windows)).and_then(power_limit),
+                    },
+                    last_seen_ts: 0,
+                    proc_util_ok: true,
+                    compute_ok: true,
+                    graphics_ok: true,
+                    temp_ok: true,
+                    power_ok: true,
+                }
             })
             .collect();
         if devices.is_empty() {
-            tracing::debug!("NVML loaded but reports no devices");
-            return None;
+            return Err("NVML reports no devices".into());
         }
-        tracing::info!(devices = devices.len(), "NVML loaded");
-        Some(Self { nvml, devices })
+        Ok(Self { nvml, devices })
     }
 
-    pub fn device_names(&self) -> Vec<String> {
-        self.devices.iter().map(|d| d.name.clone()).collect()
+    /// Devices in NVML index order.
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.devices.iter().map(|d| d.info.clone()).collect()
     }
 
-    /// PCI bus ids in NVML index order.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn bus_ids(&self) -> Vec<Option<String>> {
-        self.devices.iter().map(|d| d.bus_id.clone()).collect()
+    /// Utilization and memory of the listed devices: two cheap calls each.
+    pub fn quick(&self, indices: &[usize]) -> Result<Vec<Quick>, DriverLost> {
+        let mut health = Health::default();
+        let out = indices
+            .iter()
+            .map(|&idx| {
+                let Ok(dev) = self.nvml.device_by_index(idx as u32) else {
+                    health.add(false);
+                    return Quick::default();
+                };
+                let util = dev.utilization_rates();
+                let mem = dev.memory_info();
+                health.add(answers(&util) || answers(&mem));
+                Quick {
+                    util_pct: util.ok().map(|u| u.gpu as f32),
+                    memory: mem.ok().map(|m| (m.used, m.total)),
+                }
+            })
+            .collect();
+        health.check(out)
     }
 
-    /// Whether device `idx` drives a display (see `DeviceState`).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn drives_display(&self, idx: usize) -> bool {
-        self.devices.get(idx).is_some_and(|d| d.drives_display)
-    }
-
-    /// Utilization of one device: one cheap NVML call.
-    pub fn util_of(&self, idx: usize) -> Option<f32> {
-        let dev = self.nvml.device_by_index(idx as u32).ok()?;
-        dev.utilization_rates().ok().map(|u| u.gpu as f32)
-    }
-
-    /// Dedicated memory `(used, total)` of one device: one cheap NVML call.
-    pub fn memory_of(&self, idx: usize) -> Option<(u64, u64)> {
-        let dev = self.nvml.device_by_index(idx as u32).ok()?;
-        dev.memory_info().ok().map(|m| (m.used, m.total))
-    }
-
-    /// Per device (NVML index order): whether per-process utilization is
-    /// available. Where it is not, callers may fall back to another source.
-    pub fn proc_util_supported(&self) -> Vec<bool> {
-        self.devices.iter().map(|d| d.proc_util_ok).collect()
-    }
-
-    /// Sample every device. A PID counts as a verified native host process
-    /// when it currently exists on this host (see [`pid_exists`]); callers
-    /// that know more (for example that a PID is a WSL/VM worker) should use
-    /// [`Nvml::sample_verified`].
-    pub fn sample(&mut self) -> NvmlSample {
-        self.sample_verified(&pid_exists)
-    }
-
-    /// Like [`Nvml::sample`], with the caller deciding which PIDs are
-    /// verified native host processes for the unattributed-load computation.
-    pub fn sample_verified(&mut self, is_host_pid: &dyn Fn(u32) -> bool) -> NvmlSample {
-        self.sample_awake(is_host_pid, &[])
-    }
-
-    /// Like [`Nvml::sample_verified`], leaving devices marked `true` in
-    /// `asleep` untouched (querying would wake them): they are reported idle
-    /// with no other readings.
-    pub fn sample_awake(
-        &mut self,
-        is_host_pid: &dyn Fn(u32) -> bool,
-        asleep: &[bool],
-    ) -> NvmlSample {
-        let mut out = NvmlSample::default();
+    /// Sample every device, leaving those marked `true` in `asleep` untouched
+    /// (querying would wake them): they are reported idle with no other
+    /// readings.
+    pub fn sample(&mut self, asleep: &[bool]) -> Result<Vec<RawDevice>, DriverLost> {
+        let mut health = Health::default();
+        let mut out = Vec::with_capacity(self.devices.len());
         for (idx, state) in self.devices.iter_mut().enumerate() {
+            let mut raw = RawDevice::unread(&state.info);
             if asleep.get(idx).copied().unwrap_or(false) {
-                out.devices.push(GpuStats {
-                    name: state.name.clone(),
-                    util_pct: Some(0.0),
-                    ..Default::default()
-                });
+                raw.stats.util_pct = Some(0.0);
+                out.push(raw);
                 continue;
             }
             let Ok(dev) = self.nvml.device_by_index(idx as u32) else {
-                out.devices.push(GpuStats {
-                    name: state.name.clone(),
-                    ..Default::default()
-                });
+                health.add(false);
+                out.push(raw);
                 continue;
             };
-            let util = dev.utilization_rates().ok().map(|u| u.gpu as f32);
-            state.drives_display = drives_display(&dev);
-            let mem = dev.memory_info().ok();
-            let temp_c = if state.temp_ok {
+            let util = dev.utilization_rates();
+            let mem = dev.memory_info();
+            health.add(answers(&util) || answers(&mem));
+            raw.stats.util_pct = util.ok().map(|u| u.gpu as f32);
+            if let Ok(m) = mem {
+                raw.stats.vram_used_bytes = Some(m.used);
+                raw.stats.vram_total_bytes = Some(m.total);
+            }
+            if state.temp_ok {
                 match dev.temperature(TemperatureSensor::Gpu) {
-                    Ok(t) => Some(t as f32),
-                    Err(e) => {
-                        state.temp_ok = !is_permanent(&e);
-                        None
-                    }
+                    Ok(t) => raw.stats.temp_c = Some(t as f32),
+                    Err(e) => state.temp_ok = !is_permanent(&e),
                 }
-            } else {
-                None
-            };
-            let power_watts = if state.power_ok {
+            }
+            if state.power_ok {
                 match dev.power_usage() {
-                    Ok(mw) => Some(mw as f32 / 1000.0),
-                    Err(e) => {
-                        state.power_ok = !is_permanent(&e);
-                        None
-                    }
+                    Ok(mw) => raw.stats.power_watts = Some(mw as f32 / 1000.0),
+                    Err(e) => state.power_ok = !is_permanent(&e),
                 }
-            } else {
-                None
-            };
-
-            let procs = read_device_procs(&dev, state);
-            let host_util = procs.util.as_ref().map(|m| {
-                m.iter()
-                    .filter(|(pid, _)| is_host_pid(**pid))
-                    .map(|(_, (sm, _))| *sm)
-                    .collect::<Vec<_>>()
-            });
-            let host_vram = procs.vram.as_ref().map(|m| {
-                m.iter()
-                    .filter(|(pid, _)| is_host_pid(**pid))
-                    .map(|(_, v)| *v)
-                    .collect::<Vec<_>>()
-            });
-            let vram_used = mem.as_ref().map(|m| m.used);
-            out.devices.push(GpuStats {
-                name: state.name.clone(),
-                util_pct: util,
-                vram_used_bytes: vram_used,
-                vram_total_bytes: mem.as_ref().map(|m| m.total),
-                temp_c,
-                power_watts,
-                unattributed_util_pct: super::unattributed_util(util, host_util),
-                unattributed_vram_bytes: super::unattributed_vram(vram_used, host_vram),
-            });
-            merge_procs(&mut out.processes, procs);
+            }
+            raw.procs = read_device_procs(&dev, state);
+            out.push(raw);
         }
-        out
+        health.check(out)
     }
 }
 
-fn drives_display(dev: &nvml_wrapper::Device<'_>) -> bool {
-    dev.is_display_active().unwrap_or(false) || dev.is_display_connected().unwrap_or(false)
+/// Whether any of the devices asked still answers.
+#[derive(Default)]
+struct Health {
+    asked: usize,
+    alive: usize,
+}
+
+impl Health {
+    fn add(&mut self, alive: bool) {
+        self.asked += 1;
+        self.alive += alive as usize;
+    }
+
+    fn check<T>(self, value: T) -> Result<T, DriverLost> {
+        if self.asked > 0 && self.alive == 0 {
+            Err(DriverLost)
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+/// A reading, or an honest "this device cannot do that".
+fn answers<T>(r: &Result<T, NvmlError>) -> bool {
+    r.as_ref().err().is_none_or(is_permanent)
+}
+
+/// Apply the attribution rule. `is_host_pid` decides which PIDs are verified
+/// native host processes (callers know, for example, that a PID is a WSL or
+/// VM worker).
+pub(super) fn attribute(raw: Vec<RawDevice>, is_host_pid: &dyn Fn(u32) -> bool) -> NvmlSample {
+    let mut out = NvmlSample::default();
+    for RawDevice { mut stats, procs } in raw {
+        let host_util = procs.util.as_ref().map(|m| {
+            m.iter()
+                .filter(|(pid, _)| is_host_pid(**pid))
+                .map(|(_, (sm, _))| *sm)
+                .collect::<Vec<_>>()
+        });
+        let host_vram = procs.vram.as_ref().map(|m| {
+            m.iter()
+                .filter(|(pid, _)| is_host_pid(**pid))
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>()
+        });
+        stats.unattributed_util_pct = super::unattributed_util(stats.util_pct, host_util);
+        stats.unattributed_vram_bytes = super::unattributed_vram(stats.vram_used_bytes, host_vram);
+        out.devices.push(stats);
+        merge_procs(&mut out.processes, procs);
+    }
+    out
+}
+
+/// The board's rated power. Where the driver does not tell (some laptops),
+/// the limit in force is the closest there is.
+fn power_limit(dev: &nvml_wrapper::Device<'_>) -> Option<f32> {
+    let mw = dev
+        .power_management_limit_default()
+        .or_else(|_| dev.enforced_power_limit())
+        .ok()?;
+    (mw > 0).then_some(mw as f32 / 1000.0)
 }
 
 /// Errors that will not go away by asking again.
@@ -433,41 +444,6 @@ fn merge_procs(out: &mut HashMap<u32, ProcGpu>, procs: DeviceProcs) {
     }
 }
 
-/// Whether `pid` names a live process on this host.
-pub fn pid_exists(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(windows)]
-    {
-        win_pid_exists(pid)
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-#[cfg(windows)]
-fn win_pid_exists(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: plain handle query; the handle is closed right away.
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) => {
-            let _ = unsafe { CloseHandle(h) };
-            true
-        }
-        // Protected processes exist but refuse even limited access.
-        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
-    }
-}
-
 /// Load NVML. On Windows only from absolute, administrator-owned locations:
 /// a bare `nvml.dll` would be searched for along PATH, so on a machine without
 /// the NVIDIA driver any user-writable PATH directory could supply a DLL to
@@ -475,13 +451,7 @@ fn win_pid_exists(pid: u32) -> bool {
 fn load() -> Result<nvml_wrapper::Nvml, NvmlError> {
     #[cfg(windows)]
     {
-        let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
-        let candidates = [
-            std::path::Path::new(&windir).join(r"System32\nvml.dll"),
-            std::path::Path::new(&pf).join(r"NVIDIA Corporation\NVSMI\nvml.dll"),
-        ];
-        match candidates.iter().find(|p| p.is_file()) {
+        match library_path() {
             Some(path) => nvml_wrapper::Nvml::builder()
                 .lib_path(path.as_os_str())
                 .init(),
@@ -491,6 +461,52 @@ fn load() -> Result<nvml_wrapper::Nvml, NvmlError> {
     #[cfg(not(windows))]
     {
         nvml_wrapper::Nvml::init()
+    }
+}
+
+#[cfg(windows)]
+fn library_path() -> Option<std::path::PathBuf> {
+    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    [
+        std::path::Path::new(&windir).join(r"System32\nvml.dll"),
+        std::path::Path::new(&pf).join(r"NVIDIA Corporation\NVSMI\nvml.dll"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// A fingerprint of the installed NVIDIA driver, or `None` without one. It
+/// changes when the driver is installed, replaced or removed, and reading it
+/// touches neither NVML nor a device.
+pub(super) fn driver_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let path = library_path()?;
+        let meta = path.metadata().ok()?;
+        Some(format!(
+            "{path:?} {} {:?}",
+            meta.len(),
+            meta.modified().ok()
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let proc = std::path::Path::new("/proc/driver/nvidia");
+        if let Ok(version) = std::fs::read_to_string(proc.join("version")) {
+            let mut gpus: Vec<_> = std::fs::read_dir(proc.join("gpus"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            gpus.sort();
+            return Some(format!("{version} {gpus:?}"));
+        }
+        // WSL2 has the library, but the driver is on the Windows side.
+        std::path::Path::new("/dev/dxg")
+            .exists()
+            .then(|| "wsl".to_owned())
     }
 }
 
@@ -575,16 +591,37 @@ mod tests {
     }
 
     #[test]
-    fn try_load_does_not_panic() {
-        // Works with or without an NVIDIA driver; a second call is cheap.
-        let first = Nvml::try_load().is_some();
-        if !first {
-            assert!(Nvml::try_load().is_none());
-        }
+    fn attribution_uses_the_callers_view_of_host_pids() {
+        let raw = RawDevice {
+            stats: GpuStats {
+                util_pct: Some(90.0),
+                vram_used_bytes: Some(1000),
+                ..Default::default()
+            },
+            procs: DeviceProcs {
+                util: Some([(1, (20.0, 25.0)), (2, (60.0, 60.0))].into()),
+                vram: Some([(1, Some(300)), (2, Some(500))].into()),
+            },
+        };
+        // PID 2 is a VM worker: listed, but its load stays unattributed.
+        let s = attribute(vec![raw], &|pid| pid == 1);
+        assert_eq!(s.devices[0].unattributed_util_pct, Some(70.0));
+        assert_eq!(s.devices[0].unattributed_vram_bytes, Some(700));
+        assert_eq!(s.processes[&1].util_pct, Some(25.0));
+        assert_eq!(s.processes[&2].vram_bytes, Some(500));
     }
 
     #[test]
-    fn own_pid_exists() {
-        assert!(pid_exists(std::process::id()));
+    fn driver_is_lost_only_when_no_device_answers() {
+        let run = |alive: &[bool]| {
+            let mut h = Health::default();
+            alive.iter().for_each(|a| h.add(*a));
+            h.check(()).is_ok()
+        };
+        assert!(run(&[]), "all asleep");
+        assert!(run(&[false, true]));
+        assert!(!run(&[false, false]));
+        assert!(answers::<()>(&Err(NvmlError::NotSupported)));
+        assert!(!answers::<()>(&Err(NvmlError::GpuLost)));
     }
 }

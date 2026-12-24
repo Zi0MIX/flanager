@@ -79,7 +79,8 @@ pub struct HostEntry {
     pub id: String,
     pub display: String,
     pub tags: Vec<String>,
-    /// `host:port` in priority order (LAN first, Tailscale second).
+    /// `host:port` in priority order, tried when the host is not found by its
+    /// ID. Optional.
     pub endpoints: Vec<String>,
     /// Host IDs of in-guest agents (e.g. WSL2 distros) linked to this host.
     pub linked_guests: Vec<String>,
@@ -155,6 +156,18 @@ pub fn default_path() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
         Some(base.join("flanager").join("flanager.toml"))
     }
+}
+
+/// This user's cache directory for flanager.
+pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    Some(base?.join("flanager"))
 }
 
 /// Append the default port when an endpoint has none.
@@ -258,12 +271,6 @@ impl ClientConfig {
                     h.id
                 )));
             }
-            if h.endpoints.is_empty() {
-                warnings.push(format!(
-                    "host {:?} has no endpoints and will stay offline",
-                    h.id
-                ));
-            }
             hosts.push(HostEntry {
                 display: h
                     .display
@@ -362,6 +369,8 @@ linked_guests = ["win-server-wsl"]
         );
         assert!(c.tls.as_ref().unwrap().ca_cert.ends_with("certs/ca.crt"));
         assert_eq!(c.all_tags(), vec!["executor", "linux", "windows"]);
+        let by_id = ClientConfig::parse("[[hosts]]\nid = \"a\"\n", Path::new("f.toml")).unwrap();
+        assert!(by_id.hosts[0].endpoints.is_empty());
         assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings); // unknown linked guest
     }
 
@@ -409,7 +418,8 @@ linked_guests = ["win-server-wsl"]
         let text = include_str!("../../../examples/flanager.toml");
         let c = ClientConfig::parse(text, Path::new("flanager.toml")).unwrap();
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
-        assert_eq!(c.hosts.len(), 2);
+        assert_eq!(c.hosts.len(), 3);
+        assert!(c.hosts[0].endpoints.is_empty());
         assert!(c.tls.is_some());
     }
 }

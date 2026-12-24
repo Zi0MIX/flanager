@@ -5,7 +5,7 @@ use windows::core::PCWSTR;
 /// Put the service in a job that keeps it from crowding out the machine,
 /// mirroring the limits of the systemd unit: a commit limit (a leak ends in
 /// a restart of the agent instead of starving the machine), below-normal
-/// priority, one optional Ryzen reader and at most half a logical CPU. Best
+/// priority, the GPU and Ryzen readers and at most half a logical CPU. Best
 /// effort; each limit that fails is reported and the rest still apply.
 pub fn limit_own_resources(memory: usize) -> Vec<String> {
     use windows::Win32::System::JobObjects::{
@@ -28,7 +28,7 @@ pub fn limit_own_resources(memory: usize) -> Vec<String> {
             Err(e) => return vec![format!("job object: {}", e.message())],
         };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // The worker shares both budgets and must not outlive the service.
+        // The workers share both budgets and must not outlive the service.
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_PRIORITY_CLASS
@@ -37,10 +37,11 @@ pub fn limit_own_resources(memory: usize) -> Vec<String> {
             // the job. Only a child created with the breakaway flag does.
             | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
-        info.BasicLimitInformation.ActiveProcessLimit = 1;
+        // This process and its GPU worker.
+        info.BasicLimitInformation.ActiveProcessLimit = 2;
         #[cfg(target_arch = "x86_64")]
         if flanager_collect::ryzen_installed() {
-            info.BasicLimitInformation.ActiveProcessLimit = 2;
+            info.BasicLimitInformation.ActiveProcessLimit += 1;
         }
         info.JobMemoryLimit = memory;
         if let Err(e) = SetInformationJobObject(

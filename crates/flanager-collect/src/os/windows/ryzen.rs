@@ -12,6 +12,8 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+use crate::device::{HOLD, helpers_enabled};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
 use windows::core::w;
@@ -19,6 +21,8 @@ use windows::core::w;
 const TICK: Duration = Duration::from_secs(1);
 const STALE: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(15);
+/// A reader that says nothing for this long is ended.
+const SILENT: Duration = Duration::from_secs(12);
 
 fn elevated() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -153,10 +157,17 @@ impl Cached {
             id: 0,
         }
     }
+
+    /// Whether this is a real reading, new enough to stay on screen while
+    /// its source is being restarted.
+    fn holds(&self) -> bool {
+        self.sample.is_ok() && self.at.elapsed() < HOLD
+    }
 }
 
 pub(super) struct Monitor {
     child: Option<Child>,
+    started: Instant,
     from_service: bool,
     retry_at: Option<Instant>,
     latest: Arc<Mutex<Cached>>,
@@ -188,18 +199,20 @@ impl Monitor {
         if let Some(cache) = shared::read() {
             return Some(Self {
                 child: None,
+                started: Instant::now(),
                 from_service: true,
                 retry_at: None,
                 latest: Arc::new(Mutex::new(cache)),
             });
         }
-        Some(Self::spawn().unwrap_or_else(Self::failed_start))
+        helpers_enabled().then(|| Self::spawn().unwrap_or_else(Self::failed_start))
     }
 
     fn failed_start(error: std::io::Error) -> Self {
         Self {
             from_service: false,
             child: None,
+            started: Instant::now(),
             retry_at: elevated().then(|| Instant::now() + RETRY),
             latest: Arc::new(Mutex::new(Cached::new(format!(
                 "cannot start reader: {error}"
@@ -209,7 +222,13 @@ impl Monitor {
 
     fn retry(&mut self, now: Instant, spawn: impl FnOnce() -> std::io::Result<Self>) {
         if self.retry_at.is_some_and(|at| now >= at) {
-            *self = spawn().unwrap_or_else(Self::failed_start);
+            let old = std::mem::replace(self, spawn().unwrap_or_else(Self::failed_start));
+            // The last readings stay until the new reader has its first.
+            let mut old = old.latest.lock();
+            let mut new = self.latest.lock();
+            if old.holds() && new.sample.is_err() {
+                std::mem::swap(&mut *old, &mut *new);
+            }
         }
     }
 
@@ -239,6 +258,7 @@ impl Monitor {
         Ok(Self {
             from_service: false,
             child: Some(child),
+            started: Instant::now(),
             retry_at: None,
             latest,
         })
@@ -256,7 +276,10 @@ impl Monitor {
                     summary.ryzen_sample_id = snapshot.data.live_supported.then_some(last.id);
                 }
             } else if self.from_service {
-                *self.latest.lock() = Cached::new("local sensor service unavailable".into());
+                let mut last = self.latest.lock();
+                if !last.holds() {
+                    *last = Cached::new("local sensor service unavailable".into());
+                }
             } else {
                 self.retry(Instant::now(), Self::spawn);
             }
@@ -268,7 +291,7 @@ impl Monitor {
         let mut last = self.latest.lock();
         if child.try_wait().ok().flatten().is_some() {
             let had_reading = last.sample.is_ok();
-            if last.sample.as_ref().is_ok_and(|s| s.data.live_supported)
+            if (last.sample.as_ref().is_ok_and(|s| s.data.live_supported) && !last.holds())
                 || last.sample.as_ref().err().map(String::as_str) == Some("starting")
             {
                 last.sample =
@@ -280,11 +303,13 @@ impl Monitor {
             self.retry_at = (had_reading || elevated()).then(|| Instant::now() + RETRY);
             return;
         }
-        if last.at.elapsed() > Duration::from_secs(12) {
+        if last.at.max(self.started).elapsed() > SILENT {
             let _ = child.kill();
-            last.sample = Err("sensor reader timed out".into());
+            if !last.holds() {
+                last.sample = Err("sensor reader timed out".into());
+            }
         }
-        if last.at.elapsed() > STALE {
+        if last.at.elapsed() > HOLD {
             return;
         }
         if let Ok(snapshot) = &last.sample {
@@ -301,10 +326,16 @@ impl Monitor {
         detail.summary.ryzen_sample_id = None;
         match &last.sample {
             Err(why) => detail.notes.push(format!("Ryzen: {why}")),
-            Ok(snapshot) if snapshot.data.live_supported && last.at.elapsed() > STALE => {
+            Ok(snapshot) if snapshot.data.live_supported && !last.holds() => {
                 detail.notes.push("Ryzen readings are stale".into())
             }
             Ok(snapshot) => {
+                if snapshot.data.live_supported && last.at.elapsed() > STALE {
+                    detail.notes.push(
+                        "Ryzen: the sensor reader is not answering; showing the last readings."
+                            .into(),
+                    );
+                }
                 detail.summary.cpu_temp_c = snapshot.data.temperature_c;
                 detail.summary.ryzen_sample_id = snapshot.data.live_supported.then_some(last.id);
                 detail.local_sensor_service = self.from_service;
@@ -326,25 +357,36 @@ fn direct_reader_recovers_after_exit_without_restarting_on_every_sample() {
     child.wait().unwrap();
     let mut reader = Monitor {
         child: Some(child),
+        started: Instant::now(),
         from_service: false,
         retry_at: None,
         latest: Arc::new(Mutex::new(Cached {
             at: Instant::now(),
             sample: Ok(Default::default()),
-            id: 1,
+            id: 7,
         })),
     };
     reader.summary(&mut HostSummary::default());
     let due = reader.retry_at.expect("a working reader must recover");
     reader.retry(due - TICK, || panic!("retried before deadline"));
-    reader.retry(due, || {
+    let restarted = || {
         Ok(Monitor {
             child: None,
+            started: Instant::now(),
             from_service: false,
             retry_at: None,
             latest: Arc::new(Mutex::new(Cached::new("restarted".into()))),
         })
-    });
-    assert!(matches!(&reader.latest.lock().sample, Err(e) if e == "restarted"));
+    };
+    // The last reading stays until the new reader has one of its own.
+    reader.retry(due, restarted);
+    assert!(reader.latest.lock().sample.is_ok() && reader.latest.lock().id == 7);
     reader.retry(due + RETRY, || panic!("no retry pending"));
+    // But not for ever.
+    if let Some(old) = Instant::now().checked_sub(HOLD) {
+        reader.latest.lock().at = old;
+        reader.retry_at = Some(due);
+        reader.retry(due, restarted);
+        assert!(matches!(&reader.latest.lock().sample, Err(e) if e == "restarted"));
+    }
 }

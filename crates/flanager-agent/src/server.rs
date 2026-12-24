@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use flanager_collect::{Collector, kill_process};
 use flanager_proto::codec::{self, CodecError};
+use flanager_proto::find;
 use flanager_proto::ring::HistoryRing;
 use flanager_proto::{
     ClientMsg, HostStaticInfo, PROTOCOL_VERSION, ServerMsg, SubscriptionMode, UpdateReply,
@@ -81,10 +82,13 @@ pub struct Frame {
 
 /// State shared between the sampler thread and sessions.
 pub struct Shared {
-    info: HostStaticInfo,
+    /// Kept current by the sampler, see `Collector::static_info`.
+    info: Mutex<HostStaticInfo>,
     allow_actions: bool,
     /// Handles updates sent by viewers; unset until the agent opts in.
     updates: std::sync::OnceLock<Arc<crate::update::Receiver>>,
+    /// The listener, once viewers may be told how to reach this agent.
+    listen: std::sync::OnceLock<SocketAddr>,
     ring: Mutex<HistoryRing>,
     /// Detail interval (ms) requested by each session in Detail mode.
     demand: Mutex<HashMap<u64, u32>>,
@@ -133,6 +137,11 @@ impl Shared {
         let _ = self.updates.set(Arc::new(receiver));
     }
 
+    /// Tell viewers the addresses of this agent. Call before serving.
+    pub fn report_addresses(&self, listen: SocketAddr) {
+        let _ = self.listen.set(listen);
+    }
+
     pub fn history(&self, max: usize) -> Vec<flanager_proto::HostSummary> {
         self.ring.lock().last_n(max)
     }
@@ -158,9 +167,10 @@ impl AgentCore {
         let (summary_tx, _) = watch::channel(None);
         let (detail_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            info: collector.static_info(),
+            info: Mutex::new(collector.static_info()),
             allow_actions,
             updates: std::sync::OnceLock::new(),
+            listen: std::sync::OnceLock::new(),
             ring: Mutex::new(HistoryRing::new(ring_secs as usize)),
             demand: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
@@ -334,6 +344,10 @@ fn sampler_loop(mut collector: Box<dyn Collector>, shared: Arc<Shared>) {
         }
 
         if let Some(s) = summary {
+            let info = collector.static_info();
+            if *shared.info.lock() != info {
+                *shared.info.lock() = info;
+            }
             let due = last_ring_push.is_none_or(|t| now.duration_since(t) >= RING_MIN_SPACING);
             if due {
                 last_ring_push = Some(now);
@@ -737,9 +751,14 @@ where
             return Ok(());
         }
     }
-    let mut host_info = shared.info.clone();
+    let mut host_info = shared.info.lock().clone();
     // Read for every session: a failed update may not restart the agent.
     host_info.update = shared.updates.get().map(|u| u.describe());
+    if let Some(&listen) = shared.listen.get() {
+        // Read for every session too: addresses change while the agent runs.
+        let own = tokio::task::spawn_blocking(move || find::own_addresses(listen));
+        host_info.addresses = own.await.unwrap_or_default();
+    }
     let welcome = ServerMsg::Welcome {
         protocol_version: PROTOCOL_VERSION,
         host_info,

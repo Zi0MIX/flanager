@@ -255,7 +255,9 @@ impl SensorService {
             reader.summary(&mut Default::default());
         }
         let cache = reader.latest.lock();
-        if self.sent != cache.id || reader.child.is_none() {
+        // A reading is published once, so that its age shows; a failure may
+        // carry the id of the last reading.
+        if self.sent != cache.id || (reader.child.is_none() && cache.sample.is_err()) {
             let bytes = serde_json::to_vec(&cache.sample).map_err(|e| e.to_string())?;
             // SAFETY: monotonic across sessions for this boot.
             let now = unsafe { GetTickCount64() };
@@ -301,6 +303,7 @@ mod tests {
             _page: page,
             bell,
             reader: Some(Monitor {
+                started: Instant::now(),
                 child: None,
                 retry_at: None,
                 from_service: false,

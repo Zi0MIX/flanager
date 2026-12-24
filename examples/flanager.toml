@@ -23,8 +23,16 @@ client_cert = "certs/client.crt"
 client_key = "certs/client.key"
 
 # One entry per agent. `id` must match the agent's host_id and certificate
-# name. Endpoints are tried in order: put the LAN address first and the
-# Tailscale address second. ":9420" is added when no port is given.
+# name, and is enough to find the agent on the local network, whatever its
+# address. A VPN address is learned while connected and used when away.
+[[hosts]]
+id = "laptop"
+display = "Laptop"
+tags = ["linux"]
+
+# `endpoints` are fixed addresses or DNS names, tried in order when the search
+# by ID finds nothing. They are needed for a host only ever reached over a VPN
+# or through a forwarded port. ":9420" is added when no port is given.
 [[hosts]]
 id = "build-server"
 display = "Build-Server"

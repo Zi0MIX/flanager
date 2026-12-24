@@ -7,11 +7,13 @@ use std::time::Duration;
 use rustls::ClientConfig;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::codec::{self, CodecError};
-use crate::msg::{ClientMsg, PROTOCOL_VERSION, ServerMsg, UPDATE_CHUNK, UpdateReply};
+use crate::find::Finder;
+use crate::msg::{ClientMsg, DEFAULT_PORT, PROTOCOL_VERSION, ServerMsg, UPDATE_CHUNK, UpdateReply};
 use crate::tls;
 use crate::types::HostStaticInfo;
 
@@ -34,6 +36,11 @@ pub enum ConnectError {
         endpoint: String,
         source: std::io::Error,
     },
+    #[error("{endpoint}: another host has this address: {source}")]
+    OtherHost {
+        endpoint: String,
+        source: std::io::Error,
+    },
     #[error("{endpoint}: agent speaks protocol {agent}, this client speaks {PROTOCOL_VERSION}")]
     VersionMismatch { endpoint: String, agent: u16 },
     #[error("{endpoint}: agent error {code}: {message}")]
@@ -53,6 +60,8 @@ pub enum ConnectError {
     Tls(#[from] tls::TlsError),
     #[error("no endpoints configured")]
     NoEndpoints,
+    #[error("not found on the local network, and none of its known addresses answers")]
+    NotFound,
 }
 
 impl ConnectError {
@@ -109,7 +118,12 @@ pub async fn connect_one(
             .connect(name, tcp)
             .await
             .map_err(|source| {
-                if tls::is_auth_failure(&source) {
+                if tls::is_other_host(&source) {
+                    ConnectError::OtherHost {
+                        endpoint: ep.clone(),
+                        source,
+                    }
+                } else if tls::is_auth_failure(&source) {
                     ConnectError::Auth {
                         endpoint: ep.clone(),
                         source,
@@ -199,24 +213,111 @@ pub async fn connect_one(
     }
 }
 
-/// Try `endpoints` in priority order (LAN first, Tailscale second) and return
-/// the first successful connection. An authentication failure is returned
-/// immediately: a different route will not fix a certificate problem.
+/// Try `endpoints` in priority order (LAN first, VPN second) and return the
+/// first successful connection. An authentication failure does not end the
+/// search, because an address may meanwhile belong to another host, but it is
+/// the error to report if nothing else works.
 pub async fn connect_any(
     endpoints: &[String],
     host_id: &str,
     config: Arc<ClientConfig>,
     client_name: &str,
 ) -> Result<Connection, ConnectError> {
-    let mut last = ConnectError::NoEndpoints;
+    let mut error = ConnectError::NoEndpoints;
     for ep in endpoints {
         match connect_one(ep, host_id, config.clone(), client_name).await {
             Ok(c) => return Ok(c),
-            Err(e) if e.is_auth() => return Err(e),
-            Err(e) => last = e,
+            Err(e) => error = worse(error, e),
         }
     }
-    Err(last)
+    Err(error)
+}
+
+/// The error worth showing: the first authentication failure, else the last.
+fn worse(old: ConnectError, new: ConnectError) -> ConnectError {
+    if old.is_auth() { old } else { new }
+}
+
+/// Head start of each address over the next when several are tried at once.
+const STAGGER: Duration = Duration::from_millis(200);
+
+/// One agent, and every way to reach it.
+#[derive(Clone)]
+pub struct Target {
+    pub host_id: String,
+    /// Fixed addresses, tried when the host is not found by its ID.
+    pub endpoints: Vec<String>,
+    pub tls: Arc<ClientConfig>,
+    pub client_name: String,
+    /// `None` uses `endpoints` only.
+    pub finder: Option<Arc<Finder>>,
+}
+
+impl Target {
+    /// Connect to the host wherever it is: at the address it answers from on
+    /// the local network, at a configured endpoint, or at an address it
+    /// reported earlier, for example its VPN address.
+    pub async fn connect(&self) -> Result<Connection, ConnectError> {
+        let Some(finder) = &self.finder else {
+            return connect_any(
+                &self.endpoints,
+                &self.host_id,
+                self.tls.clone(),
+                &self.client_name,
+            )
+            .await;
+        };
+        let conn = self.search(finder).await?;
+        finder.remember(&self.host_id, &conn.host_info.addresses);
+        Ok(conn)
+    }
+
+    async fn search(&self, finder: &Finder) -> Result<Connection, ConnectError> {
+        // Agents answer on the port they serve, so ask on every likely one.
+        let mut ports = vec![DEFAULT_PORT];
+        for ep in &self.endpoints {
+            if let Some(port) = ep.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+        let mut tried: Vec<String> = Vec::new();
+        if let Some(found) = finder.ask(&self.host_id, &ports).await {
+            tried.push(found.to_string());
+        }
+        for ep in &self.endpoints {
+            if !tried.contains(ep) {
+                tried.push(ep.clone());
+            }
+        }
+        let error =
+            match connect_any(&tried, &self.host_id, self.tls.clone(), &self.client_name).await {
+                Ok(conn) => return Ok(conn),
+                Err(ConnectError::NoEndpoints) => ConnectError::NotFound,
+                Err(e) => e,
+            };
+
+        // Addresses from the last visit, and the ID as a name, which many VPNs
+        // and routers resolve. These are guesses: their errors say nothing.
+        let mut guesses = finder.remembered(&self.host_id);
+        guesses.push(format!("{}:{DEFAULT_PORT}", self.host_id));
+        guesses.retain(|g| !tried.contains(g));
+        let mut trying = JoinSet::new();
+        for (guess, delay) in guesses.into_iter().zip(0u32..) {
+            let me = self.clone();
+            trying.spawn(async move {
+                tokio::time::sleep(STAGGER * delay).await;
+                connect_one(&guess, &me.host_id, me.tls, &me.client_name).await
+            });
+        }
+        while let Some(result) = trying.join_next().await {
+            if let Ok(Ok(conn)) = result {
+                return Ok(conn);
+            }
+        }
+        Err(error)
+    }
 }
 
 /// The agent answers a verified package within this time.

@@ -19,6 +19,7 @@ mod ufmt;
 mod updates;
 mod views;
 mod widgets;
+mod window;
 
 use flanager_proto::config::{ClientConfig, ConfigError};
 
@@ -104,91 +105,9 @@ pub fn run(config: Option<PathBuf>) -> Result<(), UiError> {
         },
     };
 
-    // One backend at a time, cheapest first. Measured with the memory hint
-    // below (Task Manager memory, CPU while the pointer moves at 60 Hz):
-    // on Windows DX12 stayed near 80-110 MB on NVIDIA and Intel, Vulkan used
-    // 60 MB on Intel but 130 MB on NVIDIA, and OpenGL, which wgpu drives by
-    // copying every frame and waiting in SwapBuffers, cost the most CPU. It
-    // stays as the last resort for VMs and old GPUs. `WGPU_BACKEND`
-    // overrides the order.
-    let attempts: Vec<wgpu::Backends> = match wgpu::Backends::from_env() {
-        Some(b) => vec![b],
-        None if cfg!(windows) => vec![
-            wgpu::Backends::DX12,
-            wgpu::Backends::VULKAN,
-            wgpu::Backends::GL,
-        ],
-        None => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
-    };
     let banner = updates::finished_message().or(banner);
-    let mut payload = Some((cfg, watch, banner));
-    let mut last_err = String::new();
-    for (i, backends) in attempts.iter().enumerate() {
-        let mut startup_err: Option<std::io::Error> = None;
-        let mut created = false;
-        let result = eframe::run_native(
-            "flanager",
-            native_options(*backends),
-            Box::new(|cc| {
-                created = true;
-                let (cfg, watch, banner) = payload.take().expect("app created once");
-                let build = |rp| fleet::Fleet::new(cfg, watch, rp);
-                match app::FlanagerApp::new(cc, build, banner, config_path.clone()) {
-                    Ok(app) => Ok(Box::new(app)),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        startup_err = Some(e);
-                        Err(msg.into())
-                    }
-                }
-            }),
-        );
-        if let Some(e) = startup_err {
-            return Err(UiError::Io(e));
-        }
-        match result {
-            Ok(()) => return Ok(()),
-            Err(e) if !created && i + 1 < attempts.len() => {
-                tracing::info!(
-                    "graphics backend {backends:?} unavailable ({e}); trying the next one"
-                );
-                last_err = e.to_string();
-            }
-            Err(e) => return Err(UiError::Graphics(e.to_string())),
-        }
-    }
-    Err(UiError::Graphics(last_err))
-}
-
-fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
-    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
-    let mut setup = WgpuSetupCreateNew::default();
-    setup.instance_descriptor.backends = backends;
-    // A monitor has no use for the discrete GPU; don't wake it on laptops.
-    setup.power_preference =
-        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-    // wgpu's default memory hint reserves large blocks for games; with it the
-    // UI held 250 MB (Vulkan) to 480 MB (DX12) of mostly empty GPU heaps.
-    let default_device = setup.device_descriptor.clone();
-    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..default_device(adapter)
-    });
-    eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: WgpuConfiguration {
-            wgpu_setup: WgpuSetup::CreateNew(setup),
-            // One frame in flight: the UI never needs more, and every extra
-            // swapchain image is memory and input lag.
-            desired_maximum_frame_latency: Some(1),
-            ..Default::default()
-        },
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("flanager")
-            .with_app_id("flanager")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([760.0, 420.0])
-            .with_icon(icon()),
-        ..Default::default()
-    }
+    window::run(Box::new(move |cc| {
+        let build = |rp| fleet::Fleet::new(cfg, watch, rp);
+        app::FlanagerApp::new(cc, build, banner, config_path)
+    }))
 }

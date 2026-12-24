@@ -201,17 +201,6 @@ impl FlanagerApp {
         banner: Option<String>,
         config_path: Option<std::path::PathBuf>,
     ) -> std::io::Result<Self> {
-        if let Some(rs) = &cc.wgpu_render_state {
-            let i = rs.adapter.get_info();
-            tracing::info!(
-                "renderer: {:?} on {} ({:?}, driver {} {})",
-                i.backend,
-                i.name,
-                i.device_type,
-                i.driver,
-                i.driver_info
-            );
-        }
         let repaint = Repainter::new(cc.egui_ctx.clone());
         let fleet = fleet_builder(repaint.clone())?;
         let theme = fleet.config.ui.theme;
@@ -264,6 +253,26 @@ impl FlanagerApp {
             last_frame: None,
             restarting: false,
         })
+    }
+
+    /// What is on screen, as [`crate::perf::start_view`] takes it.
+    pub fn view(&self) -> String {
+        let view = match self.tab {
+            _ if self.fleet_mode => "fleet",
+            Tab::Overview => "overview",
+            Tab::Processes => "processes",
+            Tab::Hardware => "hardware",
+            Tab::Containers => "containers",
+        };
+        match &self.selected {
+            Some(host) => format!("{view}@{host}"),
+            None => view.into(),
+        }
+    }
+
+    /// An update is being sent or installed; ending now would cut it off.
+    pub fn updating(&self) -> bool {
+        self.updates.busy()
     }
 
     fn matches_filter(&self, r: &HostRow) -> bool {

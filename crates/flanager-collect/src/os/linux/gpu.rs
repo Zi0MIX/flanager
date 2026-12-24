@@ -19,6 +19,46 @@ use flanager_proto::types::{GpuStats, ProcessRow};
 use super::power::{RuntimePm, poll_allowed};
 use super::{read_trim, read_u64};
 
+pub(super) enum Ask {
+    /// Load and memory only.
+    Summary,
+    /// Everything, attributed to these processes.
+    Detail {
+        rows: Vec<ProcessRow>,
+        nvml_present: bool,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Reading {
+    pub cards: Vec<CardSummary>,
+    pub detail: Option<Detail>,
+}
+
+#[derive(Clone)]
+pub(super) struct CardSummary {
+    pub name: String,
+    pub is_nvidia: bool,
+    pub util_pct: Option<f32>,
+    /// Dedicated memory `(used, total)`.
+    pub vram: (Option<u64>, Option<u64>),
+}
+
+#[derive(Default)]
+pub(super) struct Detail {
+    pub gpus: Vec<GpuStats>,
+    /// pid -> (GPU%, GPU memory), for processes that use a GPU.
+    pub processes: HashMap<u32, (Option<f32>, Option<u64>)>,
+    pub notes: Vec<String>,
+}
+
+/// For [`crate::device::DeviceThread`]: a driver that is being reset can
+/// block every read of its files.
+pub(super) fn open() -> crate::device::Reader<Ask, Reading> {
+    let mut drm = DrmGpus::discover();
+    Box::new(move |ask| drm.read(ask))
+}
+
 const VENDOR_NVIDIA: u16 = 0x10de;
 const RESCAN_GPU_PROC: Duration = Duration::from_secs(5);
 const RESCAN_OTHER_PROC: Duration = Duration::from_secs(30);
@@ -55,7 +95,7 @@ struct Card {
     pm: Option<RuntimePm>,
 }
 
-pub(super) struct DrmGpus {
+struct DrmGpus {
     cards: Vec<Card>,
     /// DRM node name (`card0`, `renderD128`) -> index into `cards`.
     nodes: HashMap<String, usize>,
@@ -163,7 +203,45 @@ fn read_busy(c: &Card) -> Option<f32> {
 }
 
 impl DrmGpus {
-    pub fn discover() -> Self {
+    fn read(&mut self, ask: Ask) -> Reading {
+        let detail = match ask {
+            Ask::Summary => {
+                self.sample_util();
+                None
+            }
+            Ask::Detail {
+                mut rows,
+                nvml_present,
+            } => {
+                let mut gpus = Vec::new();
+                let notes = self.detail(&mut gpus, &mut rows, nvml_present);
+                let processes = rows
+                    .into_iter()
+                    .filter(|p| p.gpu_pct.is_some() || p.gpu_vram_bytes.is_some())
+                    .map(|p| (p.pid, (p.gpu_pct, p.gpu_vram_bytes)))
+                    .collect();
+                Some(Detail {
+                    gpus,
+                    processes,
+                    notes,
+                })
+            }
+        };
+        let cards = self
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CardSummary {
+                name: c.name.clone(),
+                is_nvidia: c.is_nvidia,
+                util_pct: self.util[i],
+                vram: (self.vram_used[i], c.vram_total_bytes),
+            })
+            .collect();
+        Reading { cards, detail }
+    }
+
+    fn discover() -> Self {
         Self::discover_at(Path::new("/sys/class/drm"))
     }
 
@@ -227,20 +305,11 @@ impl DrmGpus {
             .filter(move |(_, c)| !(nvml_present && c.is_nvidia))
     }
 
-    /// GPU names for static info. With NVML present, NVIDIA cards are
-    /// omitted here because NVML supplies their exact names.
-    pub fn names(&self, nvml_present: bool) -> Vec<String> {
-        self.visible(nvml_present)
-            .map(|(_, c)| c.name.clone())
-            .collect()
-    }
-
     /// Read device utilization and VRAM in use (cheap: two sysfs files per
-    /// AMD card) and return the maximum utilization, for
-    /// `HostSummary.gpu_max_pct`. Runtime-suspended cards count as idle
+    /// AMD card). Runtime-suspended cards count as idle
     /// without being touched and keep their last VRAM reading; power-managed
     /// cards are read only occasionally (see [`super::power`]).
-    pub fn sample_util(&mut self) -> Option<f32> {
+    fn sample_util(&mut self) {
         let now = Instant::now();
         for (i, c) in self.cards.iter_mut().enumerate() {
             if c.busy.is_none() && c.vram_used.is_none() {
@@ -255,22 +324,11 @@ impl DrmGpus {
                 self.vram_used[i] = c.vram_used.as_ref().and_then(read_u64);
             }
         }
-        self.util.iter().flatten().copied().reduce(f32::max)
-    }
-
-    /// `(used, total)` dedicated VRAM per visible card, as of the last
-    /// `sample_util`, for `HostSummary`.
-    pub fn summary_vram(
-        &self,
-        nvml_present: bool,
-    ) -> impl Iterator<Item = (Option<u64>, Option<u64>)> + '_ {
-        self.visible(nvml_present)
-            .map(|(i, c)| (self.vram_used[i], c.vram_total_bytes))
     }
 
     /// Fill `gpus` with DRM devices and attribute per-process GPU usage.
     /// Uses the utilization read by the preceding `sample_util`.
-    pub fn detail(
+    fn detail(
         &mut self,
         gpus: &mut Vec<GpuStats>,
         rows: &mut [ProcessRow],
@@ -774,21 +832,24 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         }
 
         let mut g = DrmGpus::discover_at(&drm);
-        assert_eq!(g.names(false), ["AMD GPU 0x73bf"]);
         assert_eq!(g.nodes.get("renderD128"), Some(&0));
         assert!(g.fd.is_some());
         // Capacity is known from discovery, usage after the first sample.
-        assert_eq!(
-            g.summary_vram(false).collect::<Vec<_>>(),
-            [(None, Some(17163091968))]
-        );
-        assert_eq!(g.sample_util(), Some(37.0));
-        assert_eq!(
-            g.summary_vram(true).collect::<Vec<_>>(),
-            [(Some(1 << 30), Some(17163091968))]
-        );
-        let mut gpus = Vec::new();
-        g.detail(&mut gpus, &mut [], false);
+        assert_eq!(g.cards[0].vram_total_bytes, Some(17163091968));
+        let r = g.read(Ask::Summary);
+        assert_eq!(r.cards.len(), 1);
+        assert_eq!(r.cards[0].name, "AMD GPU 0x73bf");
+        assert_eq!(r.cards[0].util_pct, Some(37.0));
+        assert_eq!(r.cards[0].vram, (Some(1 << 30), Some(17163091968)));
+        assert!(!r.cards[0].is_nvidia && r.detail.is_none());
+        let gpus = g
+            .read(Ask::Detail {
+                rows: Vec::new(),
+                nvml_present: false,
+            })
+            .detail
+            .unwrap()
+            .gpus;
         assert_eq!(gpus.len(), 1);
         let s = &gpus[0];
         assert_eq!(s.util_pct, Some(37.0));

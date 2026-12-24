@@ -3,6 +3,7 @@
 pub mod client;
 pub mod codec;
 pub mod config;
+pub mod find;
 pub mod fmt;
 pub mod fsutil;
 pub mod msg;

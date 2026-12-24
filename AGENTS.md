@@ -10,17 +10,20 @@ Rust edition 2024, MSRV `1.90` (enforced in CI). Six workspace crates under
 `crates/`:
 
 - `crates/flanager-proto` — wire protocol (`PROTOCOL_VERSION = 2`), postcard +
-  zstd framing/extensions (`codec.rs`), mTLS 1.3 (`tls.rs`), Ed25519 keygen
+  zstd framing/extensions (`codec.rs`), mTLS 1.3 (`tls.rs`), finding agents by
+  host ID (`find.rs`) and connecting to them (`client.rs`), Ed25519 keygen
   (`keygen.rs`), client config (`config.rs`), and shared metric types.
 - `crates/flanager-collect` — OS metric collectors (`os/linux/`, `os/windows/`),
-  GPU/NVML (`gpu/`), Docker client (`docker.rs`), process inspection
-  (`inspect.rs`), termination (`kill.rs`), Windows ACL checks (`winsec.rs`),
-  and Windows Ryzen PawnIO reader (`os/windows/ryzen/`).
+  threads for driver-backed readings (`device.rs`), NVML in a child process
+  (`gpu/`), Docker client (`docker.rs`), process inspection (`inspect.rs`),
+  termination (`kill.rs`), Windows ACL checks (`winsec.rs`), and Windows Ryzen
+  PawnIO reader (`os/windows/ryzen/`).
 - `crates/flanager-agent` — TLS agent server (`server.rs`), agent config
   (`config.rs`), systemd and Windows service installers (`service/`), and
   end-to-end session integration tests (`tests/session.rs`).
 - `crates/flanager-ui` — `eframe`/`egui` desktop UI, host/fleet state
-  (`fleet.rs`, `model.rs`, `net.rs`), views (`overview.rs`, `processes.rs`,
+  (`fleet.rs`, `model.rs`, `net.rs`), the window and its recovery from a lost
+  graphics device (`window.rs`), views (`overview.rs`, `processes.rs`,
   `views.rs`, `views/ryzen.rs`), adaptive repaint (`repaint.rs`), and perf
   harness (`perf.rs`).
 - `crates/flanager-update` — signed release manifests (`manifest.rs`), release
@@ -121,6 +124,10 @@ only tested; a manual run of the workflow also builds the packages.
   client. A failed update must leave the previous version running.
 - **Certificate roles**: agent certs are server-only; desktop certs require
   `--client`. Never weaken mTLS 1.3 or SAN/host-ID validation.
+- **Addresses are hints**: a host is its certificate's host ID. Answers to a
+  search, remembered addresses and `endpoints` only decide where to connect;
+  never derive trust from them. Agents answer a search only for their own ID
+  and with no more bytes than were asked.
 - **Least privilege by default**: `allow_actions` and `full_process_visibility`
   default to `false`. On Linux, adding the `docker` group is opt-in via
   explicit `docker_endpoint`.
@@ -137,6 +144,20 @@ only tested; a manual run of the workflow also builds the packages.
 - Redraw only on incoming data or user input; preserve adaptive repaint
   throttling under local CPU load (`crates/flanager-ui/src/repaint.rs`).
 - Do not wake powered-down laptop discrete GPUs during collection or UI startup.
+- **A hardware driver must never interrupt flanager.** A device that stops
+  answering keeps its last readings, with a note, for `device::HOLD`; all other
+  readings go on.
+  - Take readings from the operating system where it has them. On Windows that
+    is everything about GPUs except NVIDIA's power limit.
+  - Reads that end up in a driver go through a `DeviceThread` (`device.rs`), so
+    that a call which never returns does not hold up the sampler.
+  - Vendor libraries can crash the process they are loaded in, for example when
+    their driver is updated. Load them only in a helper process, as NVML in
+    `gpu-worker` (`gpu/worker.rs`) and PawnIO in `ryzen-worker`. A program that
+    calls `enable_helpers()` must route both commands. The Windows service's job
+    object limits its number of processes (`service/winsec.rs`); raise it for
+    any new helper.
+  - Drivers and adapters may come, go and change while flanager runs.
 - Keep **Hardware** view card and row heights stable when optional readings or
   status banners appear/disappear so scroll position does not jump (covered by
   `crates/flanager-ui/src/views/hardware_tests.rs`).

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use flanager_proto::AgentUpdate;
 use flanager_proto::config::UpdatesConfig;
 use flanager_update::fetch::{Source, write_signed};
-use flanager_update::push::{AgentAddress, Step, cache_dir, update_agent};
+use flanager_update::push::{Step, cache_dir, update_agent};
 use flanager_update::{
     Component, Installed, Layout, SignedManifest, TRUSTED_KEYS, Version, current_version, elevate,
     now_unix,
@@ -170,7 +170,7 @@ impl Worker {
         &self,
         source: Source,
         release: Arc<SignedManifest>,
-        agents: Vec<AgentAddress>,
+        agents: Vec<flanager_proto::client::Target>,
     ) {
         let cache = cache_dir(&release.version);
         let mut failed = false;
@@ -413,7 +413,7 @@ impl Updates {
             };
             s.jobs.clear();
             for id in ids {
-                match fleet.agent_address(&id) {
+                match fleet.agent_target(&id) {
                     Ok(a) => {
                         s.jobs.insert(id, Job::Queued);
                         agents.push(a);
@@ -428,6 +428,11 @@ impl Updates {
         let worker = self.worker.clone();
         self.rt
             .spawn(async move { worker.update_agents(source, release, agents).await });
+    }
+
+    pub fn busy(&self) -> bool {
+        let s = self.worker.shared.lock();
+        s.own_busy() || s.agents_busy()
     }
 
     /// End this process for the update. Returns only if the new version could

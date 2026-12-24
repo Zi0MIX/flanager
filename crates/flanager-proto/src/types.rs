@@ -44,6 +44,10 @@ pub struct HostStaticInfo {
     /// protocol 2 extension of `Welcome`; `None` for agents before 0.2.
     #[serde(skip)]
     pub update: Option<AgentUpdate>,
+    /// `address:port` at which other machines may reach this agent. Sent as a
+    /// protocol 2 extension of `Welcome`; empty for agents before 0.3.
+    #[serde(skip)]
+    pub addresses: Vec<String>,
 }
 
 /// An agent's answer to "can I update you, and with what".

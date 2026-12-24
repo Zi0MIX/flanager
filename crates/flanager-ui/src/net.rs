@@ -1,14 +1,13 @@
-//! One async task per remote host: connect (endpoints in order), fetch
+//! One async task per remote host: find and connect, fetch
 //! history, stream summaries/detail, reconnect with backoff. A dead host never
 //! blocks the UI or other hosts.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use flanager_proto::client::{ConnectError, connect_any};
+use flanager_proto::client::{ConnectError, Target};
 use flanager_proto::codec::{self, CodecError};
 use flanager_proto::{ClientMsg, ServerMsg, SubscriptionMode};
 
@@ -25,10 +24,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct RemoteTask {
     pub state: SharedHost,
-    pub endpoints: Vec<String>,
-    pub host_id: String,
-    pub tls: Arc<flanager_proto::tokio_rustls::rustls::ClientConfig>,
-    pub client_name: String,
+    pub target: Target,
     pub repaint: Repainter,
 }
 
@@ -52,12 +48,7 @@ impl RemoteTask {
             }
             self.repaint.request();
 
-            let attempt = connect_any(
-                &self.endpoints,
-                &self.host_id,
-                self.tls.clone(),
-                &self.client_name,
-            );
+            let attempt = self.target.connect();
             tokio::pin!(attempt);
             let result = loop {
                 tokio::select! {
@@ -83,7 +74,7 @@ impl RemoteTask {
                     {
                         Exit::Shutdown => return,
                         Exit::Lost(why) => {
-                            debug!("{}: connection lost: {why}", self.host_id);
+                            debug!("{}: connection lost: {why}", self.target.host_id);
                             let mut s = self.state.write();
                             s.conn = ConnState::Offline;
                             s.last_error = Some(why);
@@ -319,6 +310,8 @@ fn expected_interval(mode: SubscriptionMode, interval_ms: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::model::HostState;
     use flanager_proto::{
@@ -357,10 +350,13 @@ mod tests {
         )));
         let remote = RemoteTask {
             state: state.clone(),
-            endpoints: entry.endpoints,
-            host_id: entry.id,
-            tls: tls::client_config(&paths("client")).unwrap(),
-            client_name: "test".into(),
+            target: Target {
+                endpoints: entry.endpoints,
+                host_id: entry.id,
+                tls: tls::client_config(&paths("client")).unwrap(),
+                client_name: "test".into(),
+                finder: None,
+            },
             repaint: Repainter::new(Default::default()),
         };
         let (tx, rx) = mpsc::unbounded_channel();
@@ -391,6 +387,7 @@ mod tests {
                         gpu_names: vec![],
                         agent_version: env!("CARGO_PKG_VERSION").into(),
                         update: None,
+                        addresses: vec![],
                     },
                 },
             )

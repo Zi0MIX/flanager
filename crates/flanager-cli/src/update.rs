@@ -79,9 +79,11 @@ pub fn run(config: Option<PathBuf>, cmd: UpdateCmd) -> Result<(), Failure> {
 #[cfg(feature = "gui")]
 fn viewer(config: Option<PathBuf>, update: Option<Vec<String>>) -> Result<(), Failure> {
     use crate::{EXIT_CONFIG, EXIT_TLS};
+    use flanager_proto::client::Target;
+    use flanager_proto::find::Finder;
     use flanager_update::Version;
     use flanager_update::fetch::Source;
-    use flanager_update::push::{AgentAddress, Step, cache_dir, update_agent};
+    use flanager_update::push::{Step, cache_dir, update_agent};
     use std::sync::Arc;
 
     let cfg = match config.or_else(flanager_proto::config::default_path) {
@@ -120,6 +122,8 @@ fn viewer(config: Option<PathBuf>, update: Option<Vec<String>>) -> Result<(), Fa
         .tls
         .as_ref()
         .ok_or((EXIT_CONFIG, "no [tls] section in flanager.toml".to_string()))?;
+    let finder = Finder::new(&tls.ca_cert, Finder::default_memory());
+    let finder = Arc::new(finder.map_err(|e| (EXIT_TLS, e.to_string()))?);
     let tls = flanager_proto::tls::client_config(tls).map_err(|e| (EXIT_TLS, e.to_string()))?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -136,20 +140,14 @@ fn viewer(config: Option<PathBuf>, update: Option<Vec<String>>) -> Result<(), Fa
                 continue;
             }
             let named = update.as_ref().is_some_and(|w| w.contains(&h.id));
-            let agent = AgentAddress {
+            let agent = Target {
                 host_id: h.id.clone(),
                 endpoints: h.endpoints.clone(),
                 tls: tls.clone(),
                 client_name: format!("flanager-update/{current}"),
+                finder: Some(finder.clone()),
             };
-            let (status, ok) = match flanager_proto::client::connect_any(
-                &agent.endpoints,
-                &agent.host_id,
-                agent.tls.clone(),
-                &agent.client_name,
-            )
-            .await
-            {
+            let (status, ok) = match agent.connect().await {
                 Err(e) => (format!("unreachable: {e}"), false),
                 Ok(c) => {
                     let v = &c.host_info.agent_version;

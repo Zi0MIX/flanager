@@ -22,6 +22,10 @@ full_process_visibility = false
 # package. Off by default. On Linux, run `flanager-agent agent install` after
 # changing it.
 allow_updates = false
+# Answer viewers of this fleet that look for this host by its ID on the local
+# network (UDP, same port as above). On by default; has no effect when `listen`
+# names a single address.
+discoverable = true
 # Docker Engine socket. Defaults to /var/run/docker.sock or
 # \\.\pipe\docker_engine (used only when present); "" disables container metrics.
 # On Linux, explicitly setting this socket adds the root-equivalent docker

@@ -17,6 +17,8 @@ tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 toml.workspace = true
+ring.workspace = true
+if-addrs.workspace = true
 
 rcgen = { workspace = true, optional = true }
 time = { version = "0.3", optional = true }

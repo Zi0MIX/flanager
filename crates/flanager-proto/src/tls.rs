@@ -204,6 +204,18 @@ pub fn is_auth_failure(err: &std::io::Error) -> bool {
     }
 }
 
+/// True when the peer is a genuine member of the fleet, but not the host that
+/// was expected at this address.
+pub fn is_other_host(err: &std::io::Error) -> bool {
+    use rustls::CertificateError as C;
+    matches!(
+        err.get_ref().and_then(|e| e.downcast_ref()),
+        Some(rustls::Error::InvalidCertificate(
+            C::NotValidForName | C::NotValidForNameContext { .. }
+        ))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +345,7 @@ mod tests {
         let (_s, c) = handshake(server, client, "some-other-host").await;
         let c = c.unwrap_err();
         assert!(is_auth_failure(&c), "client error: {c:?}");
+        assert!(is_other_host(&c), "client error: {c:?}");
     }
 
     #[test]

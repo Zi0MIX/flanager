@@ -1,12 +1,14 @@
 //! `flanager probe`: connect to one agent and print what it sends.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
 
-use flanager_proto::client::{ConnectError, connect_any};
+use flanager_proto::client::{ConnectError, Target};
 use flanager_proto::config::{ClientConfig, normalize_endpoint};
+use flanager_proto::find::Finder;
 use flanager_proto::tls::{TlsPaths, client_config};
 use flanager_proto::{ClientMsg, HostSummary, ServerMsg, SubscriptionMode, fmt};
 
@@ -14,11 +16,11 @@ use crate::{EXIT_CONFIG, EXIT_RUNTIME, EXIT_TLS, Failure};
 
 #[derive(Args, Debug)]
 pub struct ProbeArgs {
-    /// Host ID (must match the agent certificate SAN). Endpoints come from
-    /// flanager.toml unless --endpoint is given.
+    /// Host ID (must match the agent certificate SAN). The host is looked for
+    /// on the network and at its flanager.toml endpoints.
     #[arg(long)]
     pub host: String,
-    /// Agent address(es) in priority order, e.g. 192.0.2.15:9420.
+    /// Use only these addresses, in priority order, e.g. 192.0.2.15:9420.
     #[arg(long)]
     pub endpoint: Vec<String>,
     /// CA certificate (overrides flanager.toml [tls]).
@@ -89,27 +91,37 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
         cfg.as_ref()
             .and_then(|c| c.hosts.iter().find(|h| h.id == args.host))
             .map(|h| h.endpoints.clone())
-            .ok_or((
-                EXIT_CONFIG,
-                format!(
-                    "host {:?} is not in flanager.toml; pass --endpoint",
-                    args.host
-                ),
-            ))?
+            .unwrap_or_default()
     };
+    flanager_proto::tls::validate_host_id(&args.host).map_err(|e| (EXIT_CONFIG, e))?;
     let client_tls = client_config(&tls).map_err(|e| (EXIT_TLS, e.to_string()))?;
+    let finder = if args.endpoint.is_empty() {
+        let finder = Finder::new(&tls.ca_cert, Finder::default_memory());
+        Some(Arc::new(finder.map_err(|e| (EXIT_TLS, e.to_string()))?))
+    } else {
+        None
+    };
+    let target = Target {
+        host_id: args.host.clone(),
+        endpoints,
+        tls: client_tls,
+        client_name: format!("flanager-probe/{}", env!("CARGO_PKG_VERSION")),
+        finder,
+    };
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| (EXIT_RUNTIME, e.to_string()))?;
     rt.block_on(async move {
-        let name = format!("flanager-probe/{}", env!("CARGO_PKG_VERSION"));
-        let mut conn = connect_any(&endpoints, &args.host, client_tls, &name)
+        let mut conn = target
+            .connect()
             .await
             .map_err(|e| {
                 let code = match &e {
-                    ConnectError::Auth { .. } | ConnectError::Tls(_) => EXIT_TLS,
+                    ConnectError::Auth { .. }
+                    | ConnectError::OtherHost { .. }
+                    | ConnectError::Tls(_) => EXIT_TLS,
                     _ => EXIT_RUNTIME,
                 };
                 (code, e.to_string())
@@ -206,12 +218,14 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
                     }
                     for g in &d.gpus {
                         say!(
-                            "  gpu {}: util {} vram {}/{} unattributed {}",
+                            "  gpu {}: util {} vram {}/{} unattributed {} temp {} power {}",
                             g.name,
                             g.util_pct.map(fmt::pct).unwrap_or("-".into()),
                             g.vram_used_bytes.map(fmt::bytes).unwrap_or("-".into()),
                             g.vram_total_bytes.map(fmt::bytes).unwrap_or("-".into()),
                             g.unattributed_util_pct.map(fmt::pct).unwrap_or("-".into()),
+                            g.temp_c.map(|t| format!("{t:.0}°C")).unwrap_or("-".into()),
+                            g.power_watts.map(|w| format!("{w:.0} W")).unwrap_or("-".into()),
                         );
                     }
                     let mut procs = d.processes.clone();

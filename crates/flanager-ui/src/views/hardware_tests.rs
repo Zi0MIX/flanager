@@ -30,6 +30,7 @@ fn host() -> HostState {
         gpu_names: vec![],
         agent_version: "test".into(),
         update: None,
+        addresses: vec![],
     });
     state
 }

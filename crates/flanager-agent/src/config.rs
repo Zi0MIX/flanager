@@ -44,6 +44,8 @@ struct RawAgent {
     full_process_visibility: bool,
     #[serde(default)]
     allow_updates: bool,
+    #[serde(default = "default_discoverable")]
+    discoverable: bool,
     docker_endpoint: Option<String>,
 }
 
@@ -63,6 +65,10 @@ fn default_ring() -> u32 {
     DEFAULT_RING_SECS
 }
 
+fn default_discoverable() -> bool {
+    true
+}
+
 /// Validated agent configuration with paths resolved against the config
 /// file's directory.
 #[derive(Debug, Clone)]
@@ -79,6 +85,10 @@ pub struct AgentConfig {
     /// Accept newer signed releases from viewers. Only for agents installed
     /// from a package.
     pub allow_updates: bool,
+    /// Answer viewers of this fleet that look for this host on the local
+    /// network. Always off when `listen` names a single address: viewers need
+    /// that one in their configuration anyway.
+    pub discoverable: bool,
     pub docker: DockerEndpoint,
     pub tls: TlsPaths,
 }
@@ -167,6 +177,7 @@ impl AgentConfig {
             allow_actions: a.allow_actions,
             full_process_visibility: a.full_process_visibility,
             allow_updates: a.allow_updates,
+            discoverable: a.discoverable && listen.ip().is_unspecified(),
             docker: DockerEndpoint::from_config(a.docker_endpoint.as_deref()),
             tls: TlsPaths {
                 ca_cert: resolve(&base, &raw.tls.ca_cert),
@@ -226,6 +237,14 @@ server_key = "node.key"
         let c = AgentConfig::parse(text, Path::new("agent.toml")).unwrap();
         assert_eq!(c.listen.to_string(), "0.0.0.0:9420");
         assert_eq!(c.ring_buffer_secs, 1800);
+        assert!(c.discoverable);
+        for (from, to) in [
+            ("[tls]", "discoverable = false\n[tls]"),
+            ("[tls]", "listen = \"127.0.0.1:9420\"\n[tls]"),
+        ] {
+            let c = AgentConfig::parse(&text.replace(from, to), Path::new("a.toml")).unwrap();
+            assert!(!c.discoverable, "{to}");
+        }
         assert_eq!(c.docker, DockerEndpoint::Disabled);
         assert_eq!(c.tls.ca_cert, Path::new(".").join("ca.crt"));
     }

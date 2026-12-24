@@ -2,8 +2,10 @@
 //!
 //! The sensor list (file paths and labels) is discovered once and refreshed
 //! every few minutes; each sample then only reads the `temp*_input` files.
+//! Each read asks the device's driver (an NVMe drive even sends a command),
+//! so the parent does it on a [`crate::device::DeviceThread`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,8 +44,39 @@ struct Scan {
     drives: HashMap<String, Drive>,
 }
 
+pub(super) enum Ask {
+    Cpu,
+    /// Everything. Lists the disks known to be spinning (recent I/O).
+    All(HashSet<String>),
+}
+
 #[derive(Default)]
-pub(super) struct Hwmon {
+pub(super) struct Temperatures {
+    pub cpu: Option<f32>,
+    /// Empty when only the CPU was asked for.
+    pub sensors: Vec<TempSensor>,
+    /// Whole block device name -> temperature. Likewise.
+    pub drives: HashMap<String, f32>,
+}
+
+/// For [`crate::device::DeviceThread`].
+pub(super) fn open() -> crate::device::Reader<Ask, Temperatures> {
+    let mut hwmon = Hwmon::default();
+    Box::new(move |ask| Temperatures {
+        cpu: hwmon.cpu_temp(),
+        sensors: match &ask {
+            Ask::Cpu => Vec::new(),
+            Ask::All(_) => hwmon.sensors(),
+        },
+        drives: match &ask {
+            Ask::Cpu => HashMap::new(),
+            Ask::All(spinning) => hwmon.drive_temps(&|dev| spinning.contains(dev)),
+        },
+    })
+}
+
+#[derive(Default)]
+struct Hwmon {
     scan: Scan,
     scanned_at: Option<Instant>,
 }

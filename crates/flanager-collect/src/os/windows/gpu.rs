@@ -26,13 +26,15 @@ use windows::Win32::Graphics::Dxgi::{
 
 use super::pdh::{self, Counter, Query};
 
-pub const VENDOR_NVIDIA: u32 = 0x10DE;
+/// Vendor and device ID of the Microsoft Basic Render Driver, which Windows
+/// does not always flag as software.
+const BASIC_RENDER: (u32, u32) = (0x1414, 0x8C);
+const ADAPTER_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct Adapter {
     pub luid: u64,
     pub name: String,
-    pub vendor_id: u32,
     pub dedicated_bytes: u64,
     /// System memory the adapter may borrow (DXGI `SharedSystemMemory`).
     pub shared_bytes: u64,
@@ -86,7 +88,9 @@ pub fn enum_adapters() -> Vec<Adapter> {
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
             let Ok(d) = adapter.GetDesc1() else { continue };
-            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (d.VendorId, d.DeviceId) == BASIC_RENDER
+            {
                 continue;
             }
             let luid = luid_u64(d.AdapterLuid.HighPart as u32, d.AdapterLuid.LowPart);
@@ -103,7 +107,6 @@ pub fn enum_adapters() -> Vec<Adapter> {
                 name: String::from_utf16_lossy(&d.Description[..len])
                     .trim()
                     .to_string(),
-                vendor_id: d.VendorId,
                 dedicated_bytes: d.DedicatedVideoMemory as u64,
                 shared_bytes: d.SharedSystemMemory as u64,
                 integrated: integrated.get(&luid).copied(),
@@ -111,6 +114,33 @@ pub fn enum_adapters() -> Vec<Adapter> {
         }
     }
     out
+}
+
+/// Notices adapters that appear, disappear or restart (a driver update gives
+/// them new LUIDs) without enumerating them on every sample.
+#[derive(Default)]
+pub struct AdapterWatch {
+    factory: Option<IDXGIFactory1>,
+    checked: Option<Instant>,
+}
+
+impl AdapterWatch {
+    /// Whether the adapters changed since the last call that said so.
+    /// Checked every few seconds; touches no device.
+    pub fn changed(&mut self, now: Instant) -> bool {
+        if self.checked.is_some_and(|t| now < t + ADAPTER_CHECK) {
+            return false;
+        }
+        let first = self.checked.replace(now).is_none();
+        // SAFETY: plain calls on an owned factory.
+        unsafe {
+            if self.factory.as_ref().is_some_and(|f| f.IsCurrent().into()) {
+                return false;
+            }
+            self.factory = CreateDXGIFactory1().ok();
+            !first
+        }
+    }
 }
 
 /// Adapter LUID -> integrated, from DXCore. `dxcore.dll` is loaded at run
@@ -477,7 +507,6 @@ mod tests {
         let discrete = Adapter {
             luid: 7,
             name: "dGPU".into(),
-            vendor_id: 0x1002,
             dedicated_bytes: 12 * G,
             shared_bytes: 16 * G,
             integrated: Some(false),

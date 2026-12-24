@@ -78,6 +78,7 @@ impl SystemCollector {
             gpu_names: Vec::new(),
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             update: None,
+            addresses: vec![],
         };
         os.refine_static(&mut info);
 
@@ -150,6 +151,9 @@ impl SystemCollector {
             },
             container_running: None,
         };
+        if self.os.refresh_gpus() {
+            self.os.refine_static(&mut self.info);
+        }
         let fresh = self.procs_fresh();
         self.os.summary(&mut summary, elapsed, fresh);
         (summary, elapsed)

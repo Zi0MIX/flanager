@@ -12,6 +12,14 @@ use flanager_collect::{Collector, CollectorConfig, DockerEndpoint, SystemCollect
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .and_then(|a| flanager_collect::serve_helper(a))
+        .is_some()
+    {
+        return;
+    }
+    flanager_collect::enable_helpers();
     let bench = args
         .iter()
         .position(|a| a == "--bench")

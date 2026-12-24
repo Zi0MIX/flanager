@@ -276,7 +276,9 @@ pub fn connection_block(ui: &mut Ui, s: &HostState, hide_addresses: bool) -> boo
         if hide_addresses {
             return;
         }
-        if !s.entry.endpoints.is_empty() {
+        if !s.is_local && s.entry.endpoints.is_empty() {
+            ui.label(dim(format!("Looked for by its ID, {}", s.entry.id)).small());
+        } else if !s.entry.endpoints.is_empty() {
             ui.label(dim(format!("Endpoints: {}", s.entry.endpoints.join(", "))).small());
         }
         if let Some(e) = &s.last_error {

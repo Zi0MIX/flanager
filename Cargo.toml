@@ -36,6 +36,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sysinfo = { version = "0.37", default-features = false, features = ["system", "disk", "network", "component", "user"] }
 parking_lot = "0.12"
 libc = "0.2"
+if-addrs = "0.16"
 ring = "0.17"
 semver = { version = "1", features = ["serde"] }
 

@@ -1,10 +1,11 @@
 //! flanager background agent.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
-use tracing::info;
+use tracing::{info, warn};
 
 pub mod config;
 pub mod server;
@@ -14,6 +15,7 @@ pub mod update;
 pub use config::{AgentConfig, ConfigError};
 
 use flanager_collect::{CollectorConfig, SystemCollector};
+use flanager_proto::find::{self, FleetKeys};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -61,7 +63,7 @@ fn run_with_ready(
     // Validate TLS material before spawning anything.
     let tls = flanager_proto::tls::server_config(&cfg.tls)?;
     if let Err(e) = flanager_proto::tls::check_own_cert(&cfg.tls, &cfg.host_id) {
-        tracing::warn!("clients will reject this agent's certificate: {e}");
+        warn!("clients will reject this agent's certificate: {e}");
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -87,6 +89,18 @@ fn run_with_ready(
             server::AgentCore::start(Box::new(collector), cfg.ring_buffer_secs, cfg.allow_actions);
         core.shared
             .accept_updates(update::Receiver::system(cfg.allow_updates));
+        core.shared.report_addresses(cfg.listen);
+        if cfg.discoverable {
+            // Viewers can still use a fixed address, so this is never fatal.
+            let keys = FleetKeys::load(&cfg.tls.ca_cert)?;
+            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, cfg.listen.port())).await {
+                Ok(socket) => drop(tokio::spawn(find::serve(socket, keys, cfg.host_id.clone()))),
+                Err(e) => warn!(
+                    "viewers cannot find this host by its ID: cannot listen on UDP {}: {e}",
+                    cfg.listen.port()
+                ),
+            }
+        }
         info!(
             "flanager agent {} serving {} on {} (actions {})",
             env!("CARGO_PKG_VERSION"),

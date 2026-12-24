@@ -87,7 +87,9 @@ Rules:
 - `agent install` rejects config or certificate files writable or owned by any
   user other than `root`.
 - `agent install` does not modify `firewalld` or `ufw`. Open TCP 9420 manually
-  and restrict it to trusted viewer IPs when possible.
+  and restrict it to trusted viewer IPs when possible. Open UDP 9420 for the
+  local network too, so that viewers find the host by its ID; without it they
+  need its address in `endpoints`.
 
 With the package and the host's `pki/<host-id>` files in the current directory:
 
@@ -178,7 +180,8 @@ desktop app.
 
 This registers the `flanager-agent` LocalSystem service (512 MiB / 50% CPU job
 limit), restricts `node.key` and `C:\ProgramData\flanager`, adds the `flanager
-agent` inbound firewall rule for the configured port, and logs to
+agent` inbound firewall rules for the configured port (TCP, and UDP from the
+local network), and logs to
 `C:\ProgramData\flanager\agent.log` (5 MiB + `.1`).
 
 Uninstall from an elevated prompt with
@@ -197,7 +200,9 @@ binary belongs in a stable directory, with a launcher you create yourself.
    - Linux: `~/.config/flanager/certs/`
 2. Copy `ca.crt`, `client.crt`, and `client.key` into `certs/`.
 3. Copy `examples/flanager.toml` to the config directory and configure
-   `[[hosts]]` (LAN address first, Tailscale address second).
+   `[[hosts]]`. The `id` is enough for agents on the same network. Add
+   `endpoints` for those only reached over a VPN, another subnet or a
+   forwarded port.
    - If you maintain a `fleet.json` inventory, run:
      `flanager import-fleet --input fleet.json --output <path-to-flanager.toml>`
      Re-running it updates `[[hosts]]` while preserving `[ui]`, `[tls]`,
@@ -330,6 +335,11 @@ flanager ryzen
 ```
 
 Troubleshooting notes:
+- `probe` prints the address it used. If a host is only reached through
+  `endpoints`, its search by ID fails: check that UDP 9420 is open on the agent,
+  that both machines are on the same network, and that the Wi-Fi does not
+  isolate its clients. On a viewer whose own firewall drops answers to
+  broadcasts (`ufw` does), allow UDP from port 9420 of the local network.
 - If LAN probes succeed and Tailscale probes time out, check your tailnet ACL
   policy for TCP 9420.
 - Windows GUI smoke tests fail inside non-interactive SSH sessions; verify the

@@ -8,15 +8,18 @@
 //!   sample (replacing sysinfo's per-process refresh), owners resolved per
 //!   SID, and WSL/VM execution context for `vmmemWSL`/`vmmem`/`vmwp`;
 //! - Docker containers from the shared [`crate::docker::DockerMonitor`];
-//! - GPUs: NVML for NVIDIA devices, WDDM PDH counters for every adapter
-//!   (AMD/Intel device load, per-process GPU% and VRAM for all vendors), with
-//!   load no native host process owns reported as unattributed;
+//! - GPUs, for every vendor alike: load, memory and per-process use from the
+//!   WDDM PDH counters, temperature and power from the graphics kernel, with
+//!   load no native host process owns reported as unattributed. They are read
+//!   on a [`crate::device::DeviceThread`]; no vendor library is loaded;
 //! - OS version from the registry (`Windows 11 Pro 24H2 (build 26100.4061)`).
 //!
 //! CPU telemetry is optional via PawnIO.
 
+mod cards;
 mod disk;
 mod gpu;
+mod kmt;
 mod net;
 mod pdh;
 pub(crate) mod procs;
@@ -25,19 +28,24 @@ pub(crate) mod ryzen;
 mod sys;
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use flanager_proto::types::*;
 
 use crate::CollectorConfig;
+use crate::device::{ANSWER_WAIT, DeviceThread, FIRST_WAIT, HOLD};
 use crate::docker::DockerMonitor;
-use crate::gpu::nvml::Nvml;
 use crate::gpu::{host_gpu_memory, unattributed_util, unattributed_vram};
+use cards::{Reading, Tier};
 use disk::DiskPdh;
-use gpu::{Adapter, PdhGpu, PdhGpuSample, VENDOR_NVIDIA};
 use net::NetState;
 use sys::SidNames;
 
 pub(crate) use procs::terminate as terminate_process;
+
+pub(crate) fn graphics_card_present() -> bool {
+    !gpu::enum_adapters().is_empty()
+}
 
 /// Unattributed GPU load at or above this (percent) gets a note when a WSL or
 /// VM worker is running.
@@ -53,59 +61,65 @@ pub(crate) struct OsProvider {
     ryzen: Option<ryzen::Monitor>,
     net: NetState,
     net_ok: bool,
-    nvml: Option<Nvml>,
-    adapters: Vec<Adapter>,
-    /// NVML device index -> DXGI adapter LUID.
-    nvml_luids: Vec<Option<u64>>,
-    gpu_pdh: Option<PdhGpu>,
+    gpu_reader: DeviceThread<Tier, Reading>,
+    /// The latest answer of `gpu_reader`, and when it came.
+    gpus: Reading,
+    gpus_at: Instant,
+    gpu_names_changed: bool,
     sids: SidNames,
     procs: procs::ProcTable,
 }
 
 impl OsProvider {
     pub fn new(cfg: &CollectorConfig) -> Self {
-        let nvml = Nvml::try_load();
-        let adapters = gpu::enum_adapters();
-        let nvml_luids = match &nvml {
-            Some(n) => match_nvml_adapters(&n.device_names(), &adapters),
-            None => Vec::new(),
-        };
-        let gpu_pdh = if adapters.is_empty() {
-            None
-        } else {
-            PdhGpu::new(
-                adapters
-                    .iter()
-                    .filter(|a| a.is_integrated())
-                    .map(|a| a.luid)
-                    .collect(),
-            )
-        };
         let mut net = NetState::default();
         let net_ok = net.refresh();
-        Self {
+        let mut provider = Self {
             docker: DockerMonitor::start(&cfg.docker),
             disk: DiskPdh::new(),
             #[cfg(target_arch = "x86_64")]
             ryzen: ryzen::Monitor::start(),
             net,
             net_ok,
-            nvml,
-            adapters,
-            nvml_luids,
-            gpu_pdh,
+            gpu_reader: DeviceThread::new("flanager-gpu", cards::open),
+            gpus: Reading::default(),
+            gpus_at: Instant::now(),
+            gpu_names_changed: false,
             sids: SidNames::default(),
             procs: procs::ProcTable::default(),
+        };
+        provider.read_gpus(Tier::Summary, FIRST_WAIT);
+        provider
+    }
+
+    /// Bring `gpus` up to date. Without an answer it stays as it is, and
+    /// after [`HOLD`] the cards remain without readings.
+    fn read_gpus(&mut self, tier: Tier, wait: std::time::Duration) {
+        match self.gpu_reader.ask(tier, wait) {
+            Some(new) => {
+                let names = |r: &Reading| -> Vec<String> {
+                    r.cards.iter().map(|c| c.name.clone()).collect()
+                };
+                self.gpu_names_changed |= names(&new) != names(&self.gpus);
+                self.gpus = new;
+                self.gpus_at = Instant::now();
+            }
+            None if self.gpus_at.elapsed() >= HOLD => {
+                self.gpus.cards.iter_mut().for_each(cards::Card::clear);
+                self.gpus.pdh = Default::default();
+            }
+            None => {
+                let since = self.gpus_at;
+                for c in &mut self.gpus.cards {
+                    c.frozen.get_or_insert(since);
+                }
+            }
         }
     }
 
-    /// Adapters not covered by NVML: their device data comes from PDH. With
-    /// NVML loaded, every NVIDIA adapter is assumed to be an NVML device.
-    fn pdh_only_adapters(&self) -> impl Iterator<Item = &Adapter> {
-        let nvml = self.nvml.is_some();
-        self.adapters
-            .iter()
-            .filter(move |a| !(nvml && a.vendor_id == VENDOR_NVIDIA))
+    /// Whether the GPU list changed since the last call.
+    pub fn refresh_gpus(&mut self) -> bool {
+        std::mem::take(&mut self.gpu_names_changed)
     }
 
     pub fn refine_static(&mut self, info: &mut HostStaticInfo) {
@@ -115,15 +129,7 @@ impl OsProvider {
                 info.kernel_version = k;
             }
         }
-        let mut names = self
-            .nvml
-            .as_ref()
-            .map(|n| n.device_names())
-            .unwrap_or_default();
-        names.extend(self.pdh_only_adapters().map(|a| a.name.clone()));
-        if !names.is_empty() {
-            info.gpu_names = names;
-        }
+        info.gpu_names = self.gpus.cards.iter().map(|c| c.name.clone()).collect();
     }
 
     /// The `GetIfTable2` reader replaces sysinfo's network refresh, which
@@ -163,50 +169,10 @@ impl OsProvider {
             s.process_count = pi.process_count;
         }
 
-        // NVML queries wake a laptop's powered-down discrete GPU, and every
-        // second they would keep it awake. In the background tier NVML is
-        // only asked about GPUs that drive a display (those never power
-        // down); the others are read from the GPU Engine and GPU Adapter
-        // Memory counters, which the graphics kernel keeps without touching
-        // the device.
-        let mut gpu_max: Option<f32> = None;
-        let mut add = |u: f32| gpu_max = Some(gpu_max.map_or(u, |m| m.max(u)));
-        let mut vram: Vec<(Option<u64>, Option<u64>)> = Vec::new();
-        let mut shared: Vec<(Option<u64>, Option<u64>)> = Vec::new();
-        let mut pdh_luids: Vec<u64> = self.pdh_only_adapters().map(|a| a.luid).collect();
-        if let Some(n) = self.nvml.as_ref() {
-            for (idx, luid) in self.nvml_luids.iter().enumerate() {
-                if n.drives_display(idx) {
-                    if let Some(u) = n.util_of(idx) {
-                        add(u);
-                    }
-                    let mem = n.memory_of(idx);
-                    vram.push((mem.map(|m| m.0), mem.map(|m| m.1)));
-                } else if let Some(l) = luid {
-                    pdh_luids.push(*l);
-                }
-            }
-        }
-        if !pdh_luids.is_empty()
-            && let Some(g) = self.gpu_pdh.as_mut()
-        {
-            let sample = g.sample();
-            for luid in pdh_luids {
-                if let Some(u) = sample.device_util.get(&luid) {
-                    add(*u);
-                }
-                if let Some(a) = self.adapters.iter().find(|a| a.luid == luid) {
-                    if a.is_integrated() {
-                        &mut shared
-                    } else {
-                        &mut vram
-                    }
-                    .push(a.vram(Some(sample)));
-                }
-            }
-        }
-        s.gpu_max_pct = gpu_max;
-        (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) = host_gpu_memory(vram, shared);
+        self.read_gpus(Tier::Summary, ANSWER_WAIT);
+        let cards = &self.gpus.cards;
+        s.gpu_max_pct = cards.iter().filter_map(|c| c.util_pct).reduce(f32::max);
+        (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) = gpu_memory(cards);
 
         if let Some(d) = &self.docker {
             s.container_running = d.running_count();
@@ -264,26 +230,18 @@ impl OsProvider {
             .filter(|p| p.context == ProcessContext::Host)
             .map(|p| p.pid)
             .collect();
-        let nv = self
-            .nvml
-            .as_mut()
-            .map(|n| n.sample_verified(&|pid| host_pids.contains(&pid)));
-        let nv_proc_util = self
-            .nvml
-            .as_ref()
-            .map(|n| n.proc_util_supported())
-            .unwrap_or_default();
-        let pdh: Option<PdhGpuSample> = self.gpu_pdh.as_mut().map(|g| g.sample().clone());
+        self.read_gpus(Tier::Detail, ANSWER_WAIT);
+        let Reading { cards, pdh } = &self.gpus;
 
         // PDH sums over native host processes on one adapter.
-        let host_util_on = |pdh: &PdhGpuSample, luid: u64| -> Vec<f32> {
+        let host_util_on = |luid: u64| -> Vec<f32> {
             pdh.proc_util
                 .iter()
                 .filter(|(pid, _)| host_pids.contains(pid))
                 .filter_map(|(_, list)| list.iter().find(|(l, _)| *l == luid).map(|(_, u)| *u))
                 .collect()
         };
-        let host_vram_on = |pdh: &PdhGpuSample, luid: u64| -> Option<Vec<Option<u64>>> {
+        let host_vram_on = |luid: u64| -> Option<Vec<Option<u64>>> {
             pdh.has_proc_vram.then(|| {
                 pdh.proc_vram
                     .iter()
@@ -295,138 +253,66 @@ impl OsProvider {
             })
         };
 
-        let mut gpus: Vec<GpuStats> = Vec::new();
-        // Parallel to `gpus`: whether the device is an integrated GPU.
-        let mut integrated: Vec<bool> = Vec::new();
-        // LUIDs whose per-process utilization comes from NVML.
-        let mut nvml_util_luids: HashSet<u64> = HashSet::new();
-        let mut nvml_luids: HashSet<u64> = HashSet::new();
-        if let Some(nv) = &nv {
-            for (i, mut dev) in nv.devices.clone().into_iter().enumerate() {
-                let luid = self.nvml_luids.get(i).copied().flatten();
-                if let Some(l) = luid {
-                    nvml_luids.insert(l);
-                    if nv_proc_util.get(i).copied().unwrap_or(false) {
-                        nvml_util_luids.insert(l);
-                    }
+        let gpus: Vec<GpuStats> = cards
+            .iter()
+            .map(|c| {
+                // There is nothing to compare frozen readings with.
+                let live = c.frozen.is_none();
+                GpuStats {
+                    name: c.name.clone(),
+                    util_pct: c.util_pct,
+                    vram_used_bytes: c.vram_used,
+                    vram_total_bytes: c.vram_total,
+                    temp_c: c.temp_c,
+                    power_watts: c.power_watts,
+                    unattributed_util_pct: unattributed_util(
+                        c.util_pct.filter(|_| live),
+                        Some(host_util_on(c.luid)),
+                    ),
+                    unattributed_vram_bytes: unattributed_vram(
+                        c.vram_used.filter(|_| live),
+                        host_vram_on(c.luid),
+                    ),
                 }
-                if let (Some(pdh), Some(l)) = (&pdh, luid) {
-                    if dev.unattributed_util_pct.is_none() {
-                        dev.unattributed_util_pct = unattributed_util(
-                            pdh.device_util.get(&l).copied(),
-                            Some(host_util_on(pdh, l)),
-                        );
-                    }
-                    // WDDM hides per-process VRAM from NVML; the OS-side
-                    // adapter and process counters are consistent with each
-                    // other, so both sides come from PDH.
-                    if dev.unattributed_vram_bytes.is_none() {
-                        dev.unattributed_vram_bytes = unattributed_vram(
-                            pdh.adapter_vram.get(&l).copied(),
-                            host_vram_on(pdh, l),
-                        );
-                    }
-                }
-                gpus.push(dev);
-                integrated.push(false);
-            }
-        }
-        if let Some(pdh) = &pdh {
-            for a in self.pdh_only_adapters() {
-                let util = pdh.device_util.get(&a.luid).copied();
-                let (used, total) = a.vram(Some(pdh));
-                gpus.push(GpuStats {
-                    name: a.name.clone(),
-                    util_pct: util,
-                    vram_used_bytes: used,
-                    vram_total_bytes: total,
-                    temp_c: None,
-                    power_watts: None,
-                    unattributed_util_pct: unattributed_util(util, Some(host_util_on(pdh, a.luid))),
-                    unattributed_vram_bytes: unattributed_vram(used, host_vram_on(pdh, a.luid)),
-                });
-                integrated.push(a.is_integrated());
-            }
-        }
+            })
+            .collect();
 
         for p in d.processes.iter_mut() {
-            let nvp = nv.as_ref().and_then(|n| n.processes.get(&p.pid));
-            let mut util = nvp.and_then(|x| x.util_pct);
-            let mut vram = nvp.and_then(|x| x.vram_bytes);
-            let nvml_has_vram = vram.is_some();
-            if let Some(pdh) = &pdh {
-                if let Some(list) = pdh.proc_util.get(&p.pid) {
-                    for (luid, u) in list {
-                        util = Some(if nvml_util_luids.contains(luid) {
-                            // NVML is authoritative here; absent from its
-                            // samples means idle on that device.
-                            util.unwrap_or(0.0)
-                        } else {
-                            util.map_or(*u, |x| x.max(*u))
-                        });
-                    }
-                }
-                if let Some(list) = pdh.proc_vram.get(&p.pid) {
-                    for (luid, b) in list {
-                        if nvml_has_vram && nvml_luids.contains(luid) {
-                            continue;
-                        }
-                        vram = Some(vram.unwrap_or(0) + b);
-                    }
-                }
-            }
-            p.gpu_pct = util;
-            p.gpu_vram_bytes = vram;
+            p.gpu_pct = pdh
+                .proc_util
+                .get(&p.pid)
+                .and_then(|l| l.iter().map(|(_, u)| *u).reduce(f32::max));
+            p.gpu_vram_bytes = pdh
+                .proc_vram
+                .get(&p.pid)
+                .map(|l| l.iter().map(|(_, b)| *b).sum());
         }
 
         d.summary.gpu_max_pct = gpus.iter().filter_map(|g| g.util_pct).reduce(f32::max);
-        // While the host is watched every NVIDIA device is read through
-        // NVML, so the totals match the per-device figures shown with them.
         (
             d.summary.gpu_vram_used_bytes,
             d.summary.gpu_vram_total_bytes,
-        ) = {
-            let mem = |want: bool| {
-                gpus.iter()
-                    .zip(&integrated)
-                    .filter(move |(_, i)| **i == want)
-                    .map(|(g, _)| (g.vram_used_bytes, g.vram_total_bytes))
-            };
-            host_gpu_memory(mem(false), mem(true))
-        };
+        ) = gpu_memory(cards);
+        d.notes.extend(
+            cards
+                .iter()
+                .filter(|c| c.frozen.is_some())
+                .map(|c| crate::gpu::frozen_note(&c.name)),
+        );
         d.notes.extend(gpu_notes(&gpus, &d.processes));
         d.gpus = gpus;
     }
 }
 
-/// Map NVML devices to DXGI LUIDs: first by identical name, then remaining
-/// NVIDIA adapters in enumeration order. NVML exposes no LUID, so on hosts
-/// with several identical NVIDIA cards the pairing may be swapped; that only
-/// affects which card the PDH VRAM fallback reads.
-fn match_nvml_adapters(nvml_names: &[String], adapters: &[Adapter]) -> Vec<Option<u64>> {
-    let nvidia: Vec<&Adapter> = adapters
-        .iter()
-        .filter(|a| a.vendor_id == VENDOR_NVIDIA)
-        .collect();
-    let mut used = vec![false; nvidia.len()];
-    let mut out: Vec<Option<u64>> = nvml_names
-        .iter()
-        .map(|name| {
-            let i = nvidia
-                .iter()
-                .enumerate()
-                .position(|(i, a)| !used[i] && a.name.eq_ignore_ascii_case(name))?;
-            used[i] = true;
-            Some(nvidia[i].luid)
-        })
-        .collect();
-    for slot in out.iter_mut().filter(|s| s.is_none()) {
-        if let Some(i) = used.iter().position(|u| !u) {
-            used[i] = true;
-            *slot = Some(nvidia[i].luid);
-        }
-    }
-    out
+/// Host-level GPU memory `(used, total)`.
+fn gpu_memory(cards: &[cards::Card]) -> (Option<u64>, Option<u64>) {
+    let mem = |integrated: bool| {
+        cards
+            .iter()
+            .filter(move |c| c.integrated == integrated)
+            .map(|c| (c.vram_used, c.vram_total))
+    };
+    host_gpu_memory(mem(false), mem(true))
 }
 
 /// Notes about GPU load no native host process owns.
@@ -463,44 +349,6 @@ fn gpu_notes(gpus: &[GpuStats], procs: &[ProcessRow]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn adapter(luid: u64, name: &str, vendor_id: u32) -> Adapter {
-        Adapter {
-            luid,
-            name: name.into(),
-            vendor_id,
-            dedicated_bytes: 0,
-            shared_bytes: 0,
-            integrated: None,
-        }
-    }
-
-    #[test]
-    fn nvml_adapter_matching() {
-        let adapters = [
-            adapter(1, "AMD Radeon(TM) Graphics", 0x1002),
-            adapter(2, "NVIDIA GeForce RTX 3060 Ti", VENDOR_NVIDIA),
-            adapter(3, "NVIDIA RTX A2000", VENDOR_NVIDIA),
-        ];
-        let names = [
-            "NVIDIA RTX A2000".to_string(),
-            "NVIDIA GeForce RTX 3060 Ti".to_string(),
-        ];
-        assert_eq!(
-            match_nvml_adapters(&names, &adapters),
-            vec![Some(3), Some(2)]
-        );
-        // Name mismatch falls back to enumeration order; extra NVML devices get None.
-        let names = [
-            "Mystery".to_string(),
-            "Other".to_string(),
-            "Third".to_string(),
-        ];
-        assert_eq!(
-            match_nvml_adapters(&names, &adapters),
-            vec![Some(2), Some(3), None]
-        );
-    }
 
     fn proc_row(pid: u32, name: &str, context: ProcessContext) -> ProcessRow {
         ProcessRow {
@@ -570,6 +418,7 @@ mod tests {
             gpu_names: Vec::new(),
             agent_version: String::new(),
             update: None,
+            addresses: vec![],
         };
         p.refine_static(&mut info);
         assert!(info.os_version.starts_with("Windows"));

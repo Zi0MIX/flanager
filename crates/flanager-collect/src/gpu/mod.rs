@@ -1,13 +1,23 @@
 //! GPU providers shared across platforms.
 //!
 //! [`nvml`] wraps NVIDIA's NVML (loaded dynamically, so hosts without the
-//! driver simply report no NVIDIA data). The helpers here implement the
+//! driver simply report no NVIDIA data) and [`worker`] runs it in a process
+//! of its own, so a driver update cannot take the agent down. It is used only
+//! for what the operating system does not tell. The helpers here implement the
 //! "honest attribution" rule used by every GPU source: device load that no
 //! verified native host process accounts for is reported as *unattributed*
 //! (typically WSL2/VM paravirtualized compute) instead of being pinned on an
 //! unrelated host process.
 
-pub mod nvml;
+pub(crate) mod nvml;
+pub mod worker;
+
+/// Shown while a device's readings are the last ones it gave.
+pub(crate) fn frozen_note(name: &str) -> String {
+    format!(
+        "{name}: the graphics driver is not answering (it may be restarting or updating); showing the last readings."
+    )
+}
 
 /// Device utilization not owned by any verified native host process.
 ///

@@ -9,8 +9,9 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use flanager_proto::SubscriptionMode;
+use flanager_proto::client::Target;
 use flanager_proto::config::{ClientConfig, HostEntry};
-use flanager_update::push::AgentAddress;
+use flanager_proto::find::Finder;
 
 use crate::model::{ConnState, HostCommand, HostHandle, HostState};
 use crate::net::RemoteTask;
@@ -34,14 +35,25 @@ pub struct Fleet {
     last_check: Instant,
 }
 
-type ClientTls = Arc<flanager_proto::tokio_rustls::rustls::ClientConfig>;
+/// What the `[tls]` files provide: credentials, and the means to find hosts.
+#[derive(Clone)]
+struct ClientTls {
+    config: Arc<flanager_proto::tokio_rustls::rustls::ClientConfig>,
+    finder: Arc<Finder>,
+}
 
 fn tls_for(cfg: &ClientConfig) -> Result<ClientTls, String> {
     let paths = cfg
         .tls
         .as_ref()
         .ok_or("no [tls] section in flanager.toml")?;
-    flanager_proto::tls::client_config(paths).map_err(|e| e.to_string())
+    let load = || {
+        Ok(ClientTls {
+            config: flanager_proto::tls::client_config(paths)?,
+            finder: Arc::new(Finder::new(&paths.ca_cert, Finder::default_memory())?),
+        })
+    };
+    load().map_err(|e: flanager_proto::tls::TlsError| e.to_string())
 }
 
 fn mtime(p: &PathBuf) -> Option<SystemTime> {
@@ -226,20 +238,23 @@ impl Fleet {
         } else if let Ok(tls) = tls {
             let task = RemoteTask {
                 state: state.clone(),
-                endpoints,
-                host_id: id.clone(),
-                tls: tls.clone(),
-                client_name: format!(
-                    "flanager/{} on {}",
-                    env!("CARGO_PKG_VERSION"),
-                    self.local_hostname
-                ),
+                target: Target {
+                    host_id: id.clone(),
+                    endpoints,
+                    tls: tls.config.clone(),
+                    client_name: format!(
+                        "flanager/{} on {}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.local_hostname
+                    ),
+                    finder: Some(tls.finder.clone()),
+                },
                 repaint: self.repaint.clone(),
             };
             self.rt.spawn(task.run(rx));
             None
         } else {
-            let message = tls.as_ref().unwrap_err().clone();
+            let message = tls.as_ref().err().cloned().unwrap_or_default();
             let mut s = state.write();
             s.tls_blocked = true;
             s.conn = ConnState::AuthFailed {
@@ -294,13 +309,15 @@ impl Fleet {
     }
 
     /// For a separate connection to one agent, next to the monitoring one.
-    pub fn agent_address(&self, id: &str) -> Result<AgentAddress, String> {
+    pub fn agent_target(&self, id: &str) -> Result<Target, String> {
         let i = self.find(id).ok_or("The host is no longer configured")?;
         let endpoints = self.hosts[i].state.read().entry.endpoints.clone();
-        Ok(AgentAddress {
+        let tls = tls_for(&self.config)?;
+        Ok(Target {
             host_id: id.to_owned(),
             endpoints,
-            tls: tls_for(&self.config)?,
+            tls: tls.config,
+            finder: Some(tls.finder),
             client_name: format!(
                 "flanager-update/{} on {}",
                 env!("CARGO_PKG_VERSION"),

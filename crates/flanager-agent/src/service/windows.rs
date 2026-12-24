@@ -248,7 +248,12 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             "  - register service '{SERVICE_NAME}' (LocalSystem, automatic start, restart on failure):\n      \"{exe}\" agent --service --config \"{config}\""
         );
         println!(
-            "  - add inbound firewall rule '{FIREWALL_RULE}' for TCP {port} limited to that program"
+            "  - add inbound firewall rule '{FIREWALL_RULE}' for TCP {port}{} limited to that program",
+            if cfg.discoverable {
+                format!(" and, from the local network, UDP {port}")
+            } else {
+                String::new()
+            }
         );
         println!("  - start the service");
         return Ok(());
@@ -371,24 +376,29 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             &format!("name={FIREWALL_RULE}"),
         ],
     );
-    match run_cmd(
-        "netsh",
-        &[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={FIREWALL_RULE}"),
-            "dir=in",
-            "action=allow",
-            "protocol=TCP",
-            &format!("localport={port}"),
-            &format!("program={exe}"),
-            "enable=yes",
-        ],
-    ) {
-        Ok(_) => println!("added firewall rule '{FIREWALL_RULE}' (TCP {port})"),
-        Err(e) => println!("warning: could not add a firewall rule: {e}"),
+    // Viewers look for agents only on their own network.
+    let rules = [("TCP", "any"), ("UDP", "localsubnet")];
+    for (protocol, from) in &rules[..1 + usize::from(cfg.discoverable)] {
+        match run_cmd(
+            "netsh",
+            &[
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={FIREWALL_RULE}"),
+                "dir=in",
+                "action=allow",
+                &format!("protocol={protocol}"),
+                &format!("localport={port}"),
+                &format!("remoteip={from}"),
+                &format!("program={exe}"),
+                "enable=yes",
+            ],
+        ) {
+            Ok(_) => println!("added firewall rule '{FIREWALL_RULE}' ({protocol} {port})"),
+            Err(e) => println!("warning: could not add a firewall rule: {e}"),
+        }
     }
 
     service

@@ -473,7 +473,7 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             "note: no 'docker' group found; container metrics stay off until Docker is installed and the unit is reinstalled"
         );
     }
-    firewall_hint(cfg.listen.port());
+    firewall_hint(cfg.listen.port(), cfg.discoverable);
     Ok(())
 }
 
@@ -547,13 +547,19 @@ fn unit_config(unit: &str) -> Option<PathBuf> {
     words.next().map(PathBuf::from)
 }
 
-fn firewall_hint(port: u16) {
+/// UDP lets viewers on the local network find this host by its ID.
+fn firewall_hint(port: u16, discoverable: bool) {
+    let udp = |rule: String| if discoverable { rule } else { String::new() };
     if run_cmd("systemctl", &["is-active", "--quiet", "firewalld"]).is_ok() {
         println!(
-            "firewalld is active; to accept clients run:\n  firewall-cmd --permanent --add-port={port}/tcp && firewall-cmd --reload"
+            "firewalld is active; to accept clients run:\n  firewall-cmd --permanent --add-port={port}/tcp{} && firewall-cmd --reload",
+            udp(format!(" --add-port={port}/udp"))
         );
     } else if Path::new("/usr/sbin/ufw").exists() {
-        println!("if ufw is enabled, allow clients with:\n  ufw allow {port}/tcp");
+        println!(
+            "if ufw is enabled, allow clients with:\n  ufw allow {port}/tcp{}",
+            udp(format!(" && ufw allow {port}/udp"))
+        );
     }
 }
 

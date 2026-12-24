@@ -141,11 +141,15 @@ impl Perf {
     }
 }
 
+/// Names the view to open the app on.
+pub const VIEW_ENV: &str = "FLANAGER_VIEW";
+
 /// `FLANAGER_VIEW=<view>[@<host id>]` opens the app on a view, for
-/// screenshots and benchmarks of a view without clicking through to it.
+/// screenshots and benchmarks of a view without clicking through to it, and
+/// to carry on where the app was (see [`crate::window`]).
 /// Views: `overview`, `processes`, `hardware`, `containers`, `fleet`.
 pub fn start_view() -> Option<(String, Option<String>)> {
-    let v = std::env::var("FLANAGER_VIEW").ok()?;
+    let v = std::env::var(VIEW_ENV).ok()?;
     let v = v.trim().to_ascii_lowercase();
     if v.is_empty() {
         return None;

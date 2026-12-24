@@ -37,6 +37,7 @@ impl Collector for Fake {
             gpu_names: vec![],
             agent_version: "test".into(),
             update: None,
+            addresses: vec![],
         }
     }
 
@@ -449,6 +450,47 @@ async fn rejects_valid_certificate_with_conflicting_welcome_id() {
         err.is_auth() && err.to_string().contains("other-host"),
         "{err}"
     );
+}
+
+/// An address that now belongs to another agent of the fleet must not hide the
+/// right one further down the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_taken_over_by_another_host_is_passed_over() {
+    let env = start("moved", false).await;
+    keygen::issue_node(
+        &env.dir,
+        "other",
+        &env.dir,
+        "other",
+        keygen::Role::Agent,
+        false,
+    )
+    .unwrap();
+    let other = TlsAcceptor::from(server_config(&tls_paths(&env.dir, "other")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taken = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(
+        listener,
+        other,
+        env.shared.clone(),
+        std::future::pending(),
+    ));
+    let cfg = client_config(&tls_paths(&env.dir, "client")).unwrap();
+    let conn = connect_any(
+        &[taken.clone(), env.addr.clone()],
+        "test-agent",
+        cfg.clone(),
+        "it",
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn.endpoint, env.addr);
+    // The host looks offline, not as if it had refused this viewer.
+    let err = connect_any(&[taken], "test-agent", cfg, "it")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, ConnectError::OtherHost { .. }), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
