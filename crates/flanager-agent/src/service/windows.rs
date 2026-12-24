@@ -50,9 +50,9 @@ const MEMORY_LIMIT: usize = 512 << 20;
 
 /// Refuse config and TLS files that ordinary users could change: the
 /// service would trust whatever they put there, with SYSTEM rights.
-fn check_data_files(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceError> {
+fn check_data_files(config: &Path, cfg: &AgentConfig) -> Result<(), ServiceError> {
     let files = [
-        ("config", opts.config.as_path()),
+        ("config", config),
         ("CA certificate", cfg.tls.ca_cert.as_path()),
         ("certificate", cfg.tls.cert.as_path()),
         ("private key", cfg.tls.key.as_path()),
@@ -63,7 +63,7 @@ fn check_data_files(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), Serv
             Ok(None) => {}
             Ok(Some(why)) => {
                 return Err(ServiceError::Config(format!(
-                    "refusing to install: the {what} {} is not protected ({why}). \
+                    "the {what} {} is not protected ({why}). \
                      The service runs as SYSTEM, so keep its files where only administrators \
                      can write, such as C:\\ProgramData\\flanager (the default).",
                     abs.display()
@@ -84,6 +84,81 @@ fn program_of(command_line: &str) -> PathBuf {
         None => s.split(' ').next().unwrap_or(s),
     };
     PathBuf::from(program)
+}
+
+/// The program and configuration of the registered service.
+pub(super) fn prepare_restart() -> Result<(PathBuf, PathBuf), ServiceError> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| access_error("cannot open the service manager", e))?;
+    // Fail here without the rights that are needed later.
+    let access = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP;
+    let service = match manager.open_service(SERVICE_NAME, access) {
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {
+            return Err(ServiceError::Failed(
+                "no flanager agent service is installed here; `flanager-agent agent install` sets it up"
+                    .into(),
+            ));
+        }
+        r => r.map_err(|e| access_error("cannot restart the agent", e))?,
+    };
+    let command = service
+        .query_config()
+        .map_err(|e| access_error("cannot read the service configuration", e))?
+        .executable_path;
+    let command = command.to_string_lossy();
+    let config = config_of(&command).unwrap_or_else(crate::config::default_path);
+    Ok((program_of(&command), config))
+}
+
+/// After a failed restart: nobody may be there to start the service.
+pub(super) fn start_again() -> Result<(), ServiceError> {
+    let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| {
+            m.open_service(
+                SERVICE_NAME,
+                ServiceAccess::QUERY_STATUS | ServiceAccess::START,
+            )
+        })
+        .map_err(|e| access_error("cannot open the service", e))?;
+    wait_for(
+        Duration::from_secs(30),
+        "the agent service does not start",
+        || {
+            let state = service
+                .query_status()
+                .map_err(|e| access_error("cannot read the service state", e))?
+                .current_state;
+            if state == ServiceState::Stopped {
+                let _ = service.start::<&str>(&[]);
+            }
+            Ok(state == ServiceState::Running)
+        },
+    )
+}
+
+/// Run `restart` outside this service's job object, which ends with it.
+pub(super) fn launch_restart(cfg: &AgentConfig) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
+    check_data_files(&cfg.path, cfg).map_err(|e| e.to_string())?;
+    let fail = |e: std::io::Error| format!("cannot start the restart: {e}");
+    // The service's own directory: only administrators can write there.
+    let dir = cfg.path.parent().unwrap_or(Path::new("."));
+    let log = std::fs::File::create(dir.join("restart.log")).map_err(fail)?;
+    Command::new(std::env::current_exe().map_err(fail)?)
+        .arg("restart")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(fail)?)
+        .stderr(log)
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_BREAKAWAY_FROM_JOB.0)
+        .spawn()
+        .map(drop)
+        .map_err(fail)
 }
 
 /// The configuration in a service command line, as [`install`] writes it.
@@ -179,7 +254,7 @@ fn stage_binary(source: &Path, dir: &Path) -> Result<tempfile::TempPath, Service
 }
 
 pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceError> {
-    check_data_files(opts, cfg)?;
+    check_data_files(&opts.config, cfg)?;
     #[cfg(target_arch = "x86_64")]
     {
         let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -373,16 +448,6 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         "registered service '{SERVICE_NAME}' -> \"{exe}\" agent --service --config \"{config}\""
     );
 
-    let _ = run_cmd(
-        "netsh",
-        &[
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            &format!("name={FIREWALL_RULE}"),
-        ],
-    );
     // Viewers look for agents only on their own network.
     let rules = [("TCP", "any"), ("UDP", "localsubnet")];
     let needed = if cfg.local_only() {
@@ -394,7 +459,12 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
     } else {
         1 + usize::from(cfg.discoverable)
     };
-    for (protocol, from) in &rules[..needed] {
+    let present = run_cmd("reg", &["query", FIREWALL_KEY]).ok();
+    let (clear, missing) = firewall_changes(present.as_deref(), &rules[..needed], port, &exe);
+    if clear {
+        let _ = remove_firewall_rule(run_cmd);
+    }
+    for (protocol, from) in missing {
         match run_cmd(
             "netsh",
             &[
@@ -441,6 +511,49 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             _ => std::thread::sleep(Duration::from_millis(200)),
         }
     }
+}
+
+/// Where Windows keeps its firewall rules. Unlike the output of `netsh`, they
+/// are not translated.
+const FIREWALL_KEY: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+
+/// Which of the `needed` rules (protocol, remote addresses) to add, and
+/// whether to remove all of ours first. Rules that still fit are left alone:
+/// someone may have limited them to certain addresses.
+fn firewall_changes<'a>(
+    present: Option<&str>,
+    needed: &[(&'a str, &'a str)],
+    port: u16,
+    exe: &str,
+) -> (bool, Vec<(&'a str, &'a str)>) {
+    let Some(present) = present else {
+        return (true, needed.to_vec());
+    };
+    let name = format!("|Name={FIREWALL_RULE}|");
+    let mut missing = needed.to_vec();
+    for rule in present.lines().filter(|l| l.contains(&name)) {
+        let field = |key: &str| {
+            rule.split('|')
+                .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+                .unwrap_or_default()
+        };
+        let protocol = match field("Protocol") {
+            "6" => "TCP",
+            "17" => "UDP",
+            _ => "",
+        };
+        let fits = field("Action") == "Allow"
+            && field("Dir") == "In"
+            && field("LPort") == port.to_string()
+            && field("App").eq_ignore_ascii_case(exe)
+            && needed.iter().any(|(p, _)| *p == protocol);
+        if !fits {
+            return (true, needed.to_vec());
+        }
+        missing.retain(|(p, _)| *p != protocol);
+    }
+    (false, missing)
 }
 
 fn wait_for(
@@ -716,6 +829,32 @@ mod tests {
         assert!(!registration_gone(open(1072)).unwrap());
         assert!(registration_gone(open(5)).is_err());
         assert!(registration_gone(open(1060)).unwrap());
+    }
+
+    #[test]
+    fn firewall_rules_change_only_when_they_no_longer_fit() {
+        const EXE: &str = r"C:\Program Files\flanager\flanager-agent.exe";
+        let (tcp, udp) = (("TCP", "any"), ("UDP", "localsubnet"));
+        let rule = |protocol, port, extra| {
+            format!(
+                "    {{6A1395C7}}    REG_SZ    v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol={protocol}|LPort={port}|{extra}App={EXE}|Name={FIREWALL_RULE}|\r\n"
+            )
+        };
+        let other =
+            "    X    REG_SZ    v2.33|Action=Allow|Dir=In|Protocol=6|LPort=1|Name=other|\r\n";
+        let changes = |present: &str, needed: &[(&'static str, &'static str)]| {
+            firewall_changes(Some(present), needed, 9420, EXE)
+        };
+        assert_eq!(changes(other, &[tcp, udp]), (false, vec![tcp, udp]));
+        // Limited to a subnet by hand, and from before there was a UDP rule.
+        let limited = rule(6, 9420, "RA4=192.0.2.0/255.255.255.0|");
+        assert_eq!(changes(&limited, &[tcp, udp]), (false, vec![udp]));
+        let both = limited.clone() + other + &rule(17, 9420, "");
+        assert_eq!(changes(&both, &[tcp, udp]), (false, vec![]));
+        assert_eq!(changes(&both, &[tcp]), (true, vec![tcp]));
+        assert_eq!(changes(&both, &[]), (true, vec![]));
+        assert_eq!(changes(&rule(6, 9421, ""), &[tcp]), (true, vec![tcp]));
+        assert_eq!(firewall_changes(None, &[tcp], 9420, EXE), (true, vec![tcp]));
     }
 
     #[test]

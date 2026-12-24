@@ -19,7 +19,8 @@ Rust edition 2024, MSRV `1.90` (enforced in CI). Six workspace crates under
   termination (`kill.rs`), Windows ACL checks (`winsec.rs`), and Windows Ryzen
   PawnIO reader (`os/windows/ryzen/`).
 - `crates/flanager-agent` — TLS agent server (`server.rs`), agent config
-  (`config.rs`), systemd and Windows service installers (`service/`), and
+  (`config.rs`), restarts asked for by viewers (`restart.rs`), systemd and
+  Windows service installers (`service/`), and
   end-to-end session integration tests (`tests/session.rs`).
 - `crates/flanager-ui` — `eframe`/`egui` desktop UI, host/fleet state
   (`fleet.rs`, `model.rs`, `net.rs`), the window and its recovery from a lost
@@ -122,6 +123,13 @@ only tested; a manual run of the workflow also builds the packages.
   source, or a user-writable directory, and never take a path, URL or command
   from the network. `allow_updates` defaults to `false`; agents have no HTTP
   client. A failed update must leave the previous version running.
+- **Restarts**: `flanager restart` has the registered program set its own
+  service up again (`agent install`), so every setting can take effect. A setting
+  that needs a privilege or another change outside the process belongs there.
+  Nothing may be stopped before the new configuration has been checked. For a
+  viewer, the agent also refuses what would keep that viewer from coming back.
+  The request carries no data; on Linux a root helper (`flanager-restart.path`)
+  acts on it.
 - **Certificate roles**: agent certs are server-only; desktop certs require
   `--client`. Never weaken mTLS 1.3 or SAN/host-ID validation.
 - **Addresses are hints**: a host is its certificate's host ID. Answers to a

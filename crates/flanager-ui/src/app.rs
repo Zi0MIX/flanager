@@ -17,6 +17,7 @@ use crate::model::{ConnState, Freshness, HostCommand, HostState};
 use crate::overview::{self, OverviewAction, OverviewState};
 use crate::processes::{self, HostCtx, ProcAction, ProcCol, ProcView};
 use crate::repaint::Repainter;
+use crate::restart::RestartDialog;
 use crate::sidebar;
 use crate::theme::{self, tokens};
 use crate::ufmt;
@@ -160,6 +161,7 @@ enum Nav {
     TogglePause,
     Reconnect,
     Kill(KillRequest),
+    RestartAgent(String),
     Banner(String),
 }
 
@@ -183,6 +185,7 @@ pub struct FlanagerApp {
     focus_search: bool,
     focus_host_filter: bool,
     pending_kill: Option<KillRequest>,
+    restart_agent: Option<RestartDialog>,
     updates: Updates,
     theme: Theme,
     banner: Option<String>,
@@ -244,6 +247,7 @@ impl FlanagerApp {
             focus_search: false,
             focus_host_filter: false,
             pending_kill: None,
+            restart_agent: None,
             updates,
             theme,
             banner,
@@ -313,7 +317,11 @@ impl FlanagerApp {
         if ctx.input(|i| i.key_pressed(Key::F1)) {
             self.fleet_mode = !self.fleet_mode;
         }
-        if ctx.wants_keyboard_input() || self.pending_kill.is_some() || self.updates.open {
+        if ctx.wants_keyboard_input()
+            || self.pending_kill.is_some()
+            || self.restart_agent.is_some()
+            || self.updates.open
+        {
             self.host_list_focus = false;
             return;
         }
@@ -889,6 +897,9 @@ impl FlanagerApp {
                 Nav::TogglePause => self.toggle_pause(),
                 Nav::Reconnect => self.fleet.hosts[idx].send(HostCommand::Reconnect),
                 Nav::Kill(k) => self.pending_kill = Some(k),
+                Nav::RestartAgent(name) => {
+                    self.restart_agent = Some(RestartDialog::new(id.clone(), name));
+                }
                 Nav::Banner(b) => self.banner = Some(b),
             }
         }
@@ -1092,6 +1103,9 @@ fn host_header(
                     }
                 });
             }
+            if let Some(i) = s.info.as_ref().filter(|_| !s.is_local) {
+                agent_menu(ui, s, i, nav);
+            }
             if s.info.is_some() || s.is_local {
                 let (text, tip) = if s.allow_actions {
                     ("Actions enabled", "This agent can end processes")
@@ -1102,6 +1116,41 @@ fn host_header(
                     .on_hover_text(tip);
             }
         });
+    });
+}
+
+/// The agent's version, and restarting it.
+fn agent_menu(
+    ui: &mut Ui,
+    s: &HostState,
+    info: &flanager_proto::HostStaticInfo,
+    nav: &mut Vec<Nav>,
+) {
+    let button = ui.button("Agent");
+    egui::Popup::menu(&button).show(|ui| {
+        let version: String = info.agent_version.chars().take(40).collect();
+        ui.label(dim(format!("Version {version}")));
+        let problem = if !s.conn.is_live() {
+            Some("The host is not connected.".to_string())
+        } else {
+            match &info.restart {
+                None => Some("This agent is too old to be restarted from here.".into()),
+                Some(r) => r.blocked.as_ref().map(|why| {
+                    format!(
+                        "Not possible: {}",
+                        why.chars().take(300).collect::<String>()
+                    )
+                }),
+            }
+        };
+        let restart = ui.add_enabled(problem.is_none(), egui::Button::new("Restart agent…"));
+        if restart.clicked() {
+            nav.push(Nav::RestartAgent(s.display().to_owned()));
+        }
+        match problem {
+            Some(why) => restart.on_disabled_hover_text(why),
+            None => restart.on_hover_text("Apply changes made in its agent.toml"),
+        };
     });
 }
 
@@ -1452,6 +1501,11 @@ impl FlanagerApp {
             self.hardware.clear();
         }
         self.kill_dialog(ctx);
+        if let Some(d) = &self.restart_agent
+            && !d.show(ctx, &self.fleet, &self.repaint)
+        {
+            self.restart_agent = None;
+        }
         if self.updates.dialog(ctx, &self.fleet) == Next::Restart && self.restart_for_update() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

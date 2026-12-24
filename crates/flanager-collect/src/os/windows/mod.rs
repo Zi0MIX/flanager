@@ -454,6 +454,7 @@ mod tests {
             agent_version: String::new(),
             update: None,
             addresses: vec![],
+            restart: None,
         };
         p.refine_static(&mut info);
         assert!(info.os_version.starts_with("Windows"));

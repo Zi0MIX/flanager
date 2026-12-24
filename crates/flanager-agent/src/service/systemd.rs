@@ -9,9 +9,25 @@ const UNIT_DIR: &str = "/etc/systemd/system";
 const SERVICE_USER: &str = "flanager";
 /// Where `install` copies the binary when its location is not root-only.
 const INSTALL_DIR: &str = "/usr/local/lib/flanager";
-/// Root helper that installs updates the agent received.
-const UPDATE_PATH: &str = "flanager-update.path";
-const UPDATE_SERVICE: &str = "flanager-update.service";
+
+/// Something the unprivileged agent may ask root for: a path unit waits for a
+/// file from the agent and starts a service, which takes no other input.
+struct Helper {
+    path: &'static str,
+    service: &'static str,
+}
+/// Installs updates the agent received.
+const UPDATE: Helper = Helper {
+    path: "flanager-update.path",
+    service: "flanager-update.service",
+};
+/// Restarts the agent with its current settings.
+const RESTART: Helper = Helper {
+    path: "flanager-restart.path",
+    service: "flanager-restart.service",
+};
+/// In the agent's `RuntimeDirectory`, which goes away whenever it stops.
+const RESTART_REQUEST: &str = "/run/flanager/restart";
 
 // systemd waits for this datagram before declaring a Type=notify unit
 // started. A configuration, key or bind error exits before this point.
@@ -94,6 +110,9 @@ AmbientCapabilities={caps}
 CapabilityBoundingSet={caps}
 NoNewPrivileges=yes
 ProtectSystem=strict
+# For asking {restart} to restart the agent.
+RuntimeDirectory={SERVICE_USER}
+RuntimeDirectoryMode=0750
 {state}ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=no
@@ -119,37 +138,72 @@ WantedBy=multi-user.target
 ",
         exe = quote(exe),
         config = quote(config),
+        restart = RESTART.path,
     )
+}
+
+/// The unit for these settings. `exe` and `config` as the unit names them.
+fn wanted_unit(exe: &Path, config: &Path, cfg: &AgentConfig) -> String {
+    render_unit(
+        exe,
+        config,
+        needs_docker_group(&cfg.docker) && group_exists("docker"),
+        cfg.allow_actions,
+        cfg.full_process_visibility,
+        cfg.allow_updates && packaged(),
+    )
+}
+
+/// The update helper runs the packaged program as root, so only offer it when
+/// that is what is being installed.
+fn packaged() -> bool {
+    flanager_update::installed::Layout::system()
+        .running(flanager_update::Component::Agent)
+        .is_some()
+}
+
+/// Whether the configuration was changed after the unit was written, in a way
+/// that needs another unit.
+pub(crate) fn unit_outdated(cfg: &AgentConfig) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let changed = |p: &Path| std::fs::metadata(p).map(|m| (m.ctime(), m.ctime_nsec()));
+    let (Ok(unit), Ok(written), Ok(edited)) = (
+        std::fs::read_to_string(unit_path()),
+        changed(&unit_path()),
+        changed(&cfg.path),
+    ) else {
+        return false;
+    };
+    // A unit of another version alone is no reason: the package takes care of
+    // that, and this must never go in circles.
+    edited > written
+        && unit_binary(&unit).is_some_and(|exe| wanted_unit(&exe, &cfg.path, cfg) != unit)
 }
 
 /// The path unit that notices a received update, and the root service it
 /// starts. The service takes no input from the agent except files, whose
 /// release signature it verifies itself.
-fn render_update_units(exe: &Path) -> [(&'static str, String); 2] {
+fn render_update_units(exe: &Path) -> [String; 2] {
     let spool = flanager_update::installed::LINUX_SPOOL;
     let request = flanager_update::installed::REQUEST_NAME;
     [
-        (
-            UPDATE_PATH,
-            format!(
-                "\
+        format!(
+            "\
 # Installed by `flanager agent install` because allow_updates = true.
 [Unit]
 Description=Watch for a flanager agent update
 
 [Path]
 PathExists={spool}/{request}
-Unit={UPDATE_SERVICE}
+Unit={service}
 
 [Install]
 WantedBy=multi-user.target
-"
-            ),
+",
+            service = UPDATE.service,
         ),
-        (
-            UPDATE_SERVICE,
-            format!(
-                "\
+        format!(
+            "\
 # Installed by `flanager agent install` because allow_updates = true.
 [Unit]
 Description=Verify and install a flanager agent update
@@ -160,15 +214,85 @@ Type=oneshot
 ExecStart={exe} update apply --spool {spool}
 TimeoutStartSec=600
 ",
-                exe = quote(exe),
-            ),
+            exe = quote(exe),
+        ),
+    ]
+}
+
+/// The same for a restart. All the agent decides is when: the settings come
+/// from the configuration, which only root can write.
+fn render_restart_units(exe: &Path) -> [String; 2] {
+    [
+        format!(
+            "\
+# Installed by `flanager agent install`.
+[Unit]
+Description=Watch for a request to restart the flanager agent
+
+[Path]
+PathExists={RESTART_REQUEST}
+Unit={service}
+
+[Install]
+WantedBy=multi-user.target
+",
+            service = RESTART.service,
+        ),
+        format!(
+            "\
+# Installed by `flanager agent install`.
+[Unit]
+Description=Restart the flanager agent with its current settings
+Documentation=https://github.com/Zi0MIX/flanager
+# Reaching a limit would stop the path unit for good.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart={exe} restart
+TimeoutStartSec=120
+",
+            exe = quote(exe),
         ),
     ]
 }
 
 /// Whether the root helper is there to install what the agent receives.
 pub(crate) fn updates_ready() -> bool {
-    Path::new(UNIT_DIR).join(UPDATE_PATH).exists()
+    Path::new(UNIT_DIR).join(UPDATE.path).exists()
+}
+
+/// Whether the root helper is there to restart the agent.
+pub(super) fn restart_ready() -> bool {
+    Path::new(UNIT_DIR).join(RESTART.path).exists()
+}
+
+/// Ask the root helper, after checking what it would refuse without anybody
+/// noticing.
+pub(super) fn launch_restart(cfg: &AgentConfig) -> Result<(), String> {
+    if let Some(why) = super::restart_blocked() {
+        return Err(why);
+    }
+    check_data_files(&cfg.path, cfg).map_err(|e| e.to_string())?;
+    std::fs::write(RESTART_REQUEST, b"").map_err(|e| format!("cannot request a restart: {e}"))
+}
+
+/// The program and configuration of the registered service.
+pub(super) fn prepare_restart() -> Result<(PathBuf, PathBuf), ServiceError> {
+    if !is_root() {
+        return Err(ServiceError::NotPrivileged(
+            "restarting the agent needs root; re-run with sudo".into(),
+        ));
+    }
+    // First of all: a request that stayed would start this again.
+    let _ = std::fs::remove_file(RESTART_REQUEST);
+    let unit = std::fs::read_to_string(unit_path()).unwrap_or_default();
+    unit_binary(&unit).zip(unit_config(&unit)).ok_or_else(|| {
+        ServiceError::Failed(
+            "no flanager agent service is installed here; `flanager-agent agent install` sets it up"
+                .into(),
+        )
+    })
 }
 
 pub(super) fn registered() -> bool {
@@ -179,17 +303,19 @@ pub(super) fn registered_config() -> Option<PathBuf> {
     unit_config(&std::fs::read_to_string(unit_path()).ok()?)
 }
 
-/// Install the update helper, or remove it when updates are off.
-fn set_update_units(
+/// Install the units of a helper, or remove it.
+fn set_helper(
     dir: &Path,
-    exe: Option<&Path>,
+    helper: &Helper,
+    units: Option<[String; 2]>,
     mut systemctl: impl FnMut(&[&str]) -> Result<String, ServiceError>,
 ) -> Result<(), ServiceError> {
-    let Some(exe) = exe else {
-        if dir.join(UPDATE_PATH).exists() {
-            systemctl(&["disable", "--now", UPDATE_PATH])?;
+    let names = [helper.path, helper.service];
+    let Some(units) = units else {
+        if dir.join(helper.path).exists() {
+            systemctl(&["disable", "--now", helper.path])?;
         }
-        for unit in [UPDATE_PATH, UPDATE_SERVICE] {
+        for unit in names {
             match std::fs::remove_file(dir.join(unit)) {
                 Ok(()) => println!("removed {unit}"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -198,13 +324,13 @@ fn set_update_units(
         }
         return Ok(());
     };
-    for (unit, text) in render_update_units(exe) {
+    for (unit, text) in names.into_iter().zip(units) {
         std::fs::write(dir.join(unit), text)
             .map_err(|e| ServiceError::Failed(format!("cannot write {unit}: {e}")))?;
     }
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", UPDATE_PATH])?;
-    println!("enabled {UPDATE_PATH}: viewers can send signed updates");
+    systemctl(&["enable", "--now", helper.path])?;
+    println!("enabled {}", helper.path);
     Ok(())
 }
 
@@ -319,9 +445,9 @@ fn private_tmp(path: &Path) -> bool {
 
 /// Refuse config and TLS files that users other than root could change: the
 /// service would trust whatever they put there, with its capabilities.
-fn check_data_files(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceError> {
+fn check_data_files(config: &Path, cfg: &AgentConfig) -> Result<(), ServiceError> {
     let files = [
-        ("config", opts.config.as_path()),
+        ("config", config),
         ("CA certificate", cfg.tls.ca_cert.as_path()),
         ("certificate", cfg.tls.cert.as_path()),
         ("private key", cfg.tls.key.as_path()),
@@ -330,7 +456,7 @@ fn check_data_files(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), Serv
         let abs = super::absolute(path);
         if let Some(why) = writable_by_others(&abs) {
             return Err(ServiceError::Config(format!(
-                "refusing to install: the {what} {} is not protected ({why}). The service \
+                "the {what} {} is not protected ({why}). The service \
                  runs with elevated capabilities, so keep its files where only root can \
                  write, such as /etc/flanager (the default).",
                 abs.display()
@@ -349,7 +475,7 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
              the service needs its own system account"
         )));
     }
-    check_data_files(opts, cfg)?;
+    check_data_files(&opts.config, cfg)?;
     let exe_problem = writable_by_others(&opts.exe);
     let target = match &exe_problem {
         None => opts.exe.clone(),
@@ -360,20 +486,9 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         ),
     };
     let docker_group = needs_docker_group(&cfg.docker) && group_exists("docker");
-    // The helper runs the packaged program as root, so only offer it when
-    // that is what is being installed.
-    let packaged = flanager_update::installed::Layout::system()
-        .running(flanager_update::Component::Agent)
-        .is_some();
+    let packaged = packaged();
     let updates = cfg.allow_updates && packaged;
-    let unit = render_unit(
-        &target,
-        &opts.config,
-        docker_group,
-        cfg.allow_actions,
-        cfg.full_process_visibility,
-        updates,
-    );
+    let unit = wanted_unit(&target, &opts.config, cfg);
     let key = super::absolute(&cfg.tls.key);
     let mut plan = Vec::new();
     if let Some(why) = &exe_problem {
@@ -394,9 +509,14 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         plan.push("grant root-equivalent Docker socket access via the docker group".into());
     }
     plan.push(format!("write {}", unit_path().display()));
+    plan.push(format!(
+        "enable {}, which restarts the agent with its current settings when a viewer asks for it",
+        RESTART.path
+    ));
     if updates {
         plan.push(format!(
-            "enable {UPDATE_PATH}, which installs signed updates as root when the agent receives one"
+            "enable {}, which installs signed updates as root when the agent receives one",
+            UPDATE.path
         ));
     }
     plan.push(format!(
@@ -451,16 +571,26 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
     })?;
     println!("wrote {}", unit_path().display());
     run_cmd("systemctl", &["daemon-reload"])?;
+    set_helper(
+        Path::new(UNIT_DIR),
+        &RESTART,
+        Some(render_restart_units(&target)),
+        |args| run_cmd("systemctl", args),
+    )?;
     run_cmd("systemctl", &["enable", SERVICE_NAME])?;
+    // systemd refuses the sixth start within ten seconds, which would leave the
+    // agent stopped. This one is wanted, so do not count the earlier ones.
+    let _ = run_cmd("systemctl", &["reset-failed", SERVICE_NAME]);
     run_cmd("systemctl", &["restart", SERVICE_NAME])
         .and_then(|_| run_cmd("systemctl", &["is-active", "--quiet", SERVICE_NAME]))
         .map_err(|e| ServiceError::Failed(format!(
             "{e}. Check permissions for {SERVICE_USER}, the listening port and journalctl -u {SERVICE_NAME}"
         )))?;
     println!("enabled and started {SERVICE_NAME}.service");
-    set_update_units(
+    set_helper(
         Path::new(UNIT_DIR),
-        updates.then_some(target.as_path()),
+        &UPDATE,
+        updates.then(|| render_update_units(&target)),
         |args| run_cmd("systemctl", args),
     )?;
     if cfg.allow_updates && !packaged {
@@ -594,7 +724,11 @@ pub fn uninstall(dry_run: bool) -> Result<(), ServiceError> {
         ));
     }
     remove_unit(&path, |args| run_cmd("systemctl", args))?;
-    set_update_units(Path::new(UNIT_DIR), None, |args| run_cmd("systemctl", args))?;
+    for helper in [&RESTART, &UPDATE] {
+        set_helper(Path::new(UNIT_DIR), helper, None, |args| {
+            run_cmd("systemctl", args)
+        })?;
+    }
     run_cmd("systemctl", &["daemon-reload"]).map(|_| ())
 }
 
@@ -715,24 +849,29 @@ mod tests {
     }
 
     #[test]
-    fn update_helper_follows_the_setting() {
+    fn helpers_come_and_go_with_their_units() {
         let dir = tempfile::tempdir().unwrap();
         let exe = Path::new("/usr/bin/flanager-agent");
         let mut calls = Vec::new();
         let mut run = |on: bool| {
-            set_update_units(dir.path(), on.then_some(exe), |a| {
-                calls.push(a.join(" "));
-                Ok(String::new())
-            })
+            set_helper(
+                dir.path(),
+                &UPDATE,
+                on.then(|| render_update_units(exe)),
+                |a| {
+                    calls.push(a.join(" "));
+                    Ok(String::new())
+                },
+            )
             .unwrap();
         };
         run(false);
         run(true);
-        let service = std::fs::read_to_string(dir.path().join(UPDATE_SERVICE)).unwrap();
+        let service = std::fs::read_to_string(dir.path().join(UPDATE.service)).unwrap();
         assert!(service.contains(
             "ExecStart=/usr/bin/flanager-agent update apply --spool /var/lib/flanager\n"
         ));
-        let path = std::fs::read_to_string(dir.path().join(UPDATE_PATH)).unwrap();
+        let path = std::fs::read_to_string(dir.path().join(UPDATE.path)).unwrap();
         assert!(path.contains("PathExists=/var/lib/flanager/request\n"));
         run(false);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -748,6 +887,11 @@ mod tests {
             |updates| render_unit(exe, Path::new("/etc/a.toml"), false, false, false, updates);
         assert!(unit(true).contains("StateDirectory=flanager\n"));
         assert!(!unit(false).contains("StateDirectory"));
+        assert!(unit(false).contains("RuntimeDirectory=flanager\n"));
+        let [path, service] = render_restart_units(exe);
+        assert!(path.contains("PathExists=/run/flanager/restart\n"));
+        assert!(path.contains("Unit=flanager-restart.service\n"));
+        assert!(service.contains("ExecStart=/usr/bin/flanager-agent restart\n"));
     }
 
     #[test]

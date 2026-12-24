@@ -101,6 +101,7 @@ const LINUX_CPU_V1: &[u8] = b"LC01";
 const SENSOR_IDS: &[u8] = b"RS01";
 const UPDATE_V1: &[u8] = b"UP01";
 const ADDRESSES_V1: &[u8] = b"AD01";
+const RESTART_V1: &[u8] = b"RE01";
 /// Per sample: total load (`f32`) and number of cards (`u8`, 0 for none).
 const GPU_LOAD_V1: &[u8] = b"GL01";
 
@@ -117,6 +118,12 @@ pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
     {
         bytes.extend_from_slice(ADDRESSES_V1);
         bytes.extend(postcard::to_stdvec(&host_info.addresses)?);
+    }
+    if let ServerMsg::Welcome { host_info, .. } = msg
+        && let Some(restart) = &host_info.restart
+    {
+        bytes.extend_from_slice(RESTART_V1);
+        bytes.extend(postcard::to_stdvec(restart)?);
     }
     if let ServerMsg::Detail(d) = msg
         && let Some(data) = &d.ryzen
@@ -196,6 +203,13 @@ pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, C
         let (addresses, rest) = postcard::take_from_bytes(bytes)?;
         host_info.addresses = addresses;
         host_info.addresses.truncate(crate::find::MAX_ADDRESSES);
+        tail = rest;
+    }
+    if let ServerMsg::Welcome { host_info, .. } = &mut msg
+        && let Some(bytes) = tail.strip_prefix(RESTART_V1)
+    {
+        let (restart, rest) = postcard::take_from_bytes(bytes)?;
+        host_info.restart = Some(restart);
         tail = rest;
     }
     if let ServerMsg::Detail(d) = &mut msg
@@ -377,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn welcome_extensions_are_optional() {
-        let welcome = |update, addresses| ServerMsg::Welcome {
+        let welcome = |update, addresses, restart| ServerMsg::Welcome {
             protocol_version: 2,
             host_info: HostStaticInfo {
                 host_id: "box".into(),
@@ -394,20 +408,26 @@ mod tests {
                 agent_version: "0.2.0".into(),
                 update,
                 addresses,
+                restart,
             },
             allow_actions: false,
         };
-        let legacy = welcome(None, vec![]);
+        let legacy = welcome(None, vec![], None);
         let addresses = vec!["192.0.2.15:9420".to_string()];
         let update = Some(AgentUpdate {
             target: Some("linux-x86_64-deb".into()),
             blocked: Some("off".into()),
             last: Some(UpdateOutcome::default()),
         });
+        let restart = Some(AgentRestart {
+            started_unix_ms: 7,
+            blocked: Some("by hand".into()),
+        });
         for new in [
-            welcome(update.clone(), vec![]),
-            welcome(None, addresses.clone()),
-            welcome(update, addresses),
+            welcome(update.clone(), vec![], None),
+            welcome(None, addresses.clone(), None),
+            welcome(None, vec![], restart.clone()),
+            welcome(update, addresses, restart),
         ] {
             let frame = encode_server(&new).unwrap();
             // An older viewer reads the welcome and ignores the extensions.

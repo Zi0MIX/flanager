@@ -55,6 +55,9 @@ pub enum ClientMsg {
     UpdateChunk(Vec<u8>),
     /// The package is complete: verify and install it.
     UpdateFinish,
+    /// Read the configuration again and restart. Sent only to agents whose
+    /// `HostStaticInfo::restart` is present. Answered with `ActionResult`.
+    RestartAgent,
 }
 
 /// Size of the package parts in [`ClientMsg::UpdateChunk`]. Fits the agent's

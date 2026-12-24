@@ -49,6 +49,19 @@ pub struct HostStaticInfo {
     /// protocol 2 extension of `Welcome`; empty for agents up to 0.2.2.
     #[serde(skip)]
     pub addresses: Vec<String>,
+    /// Whether a viewer can restart this agent. Sent as a protocol 2
+    /// extension of `Welcome`; `None` for agents up to 0.2.2.
+    #[serde(skip)]
+    pub restart: Option<AgentRestart>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRestart {
+    /// When this agent process started, to tell a restart from a lost
+    /// connection.
+    pub started_unix_ms: u64,
+    /// Why the agent cannot restart itself, or `None` when it can.
+    pub blocked: Option<String>,
 }
 
 /// An agent's answer to "can I update you, and with what".

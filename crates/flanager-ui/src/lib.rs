@@ -13,6 +13,7 @@ mod overview;
 mod perf;
 mod processes;
 mod repaint;
+mod restart;
 mod sidebar;
 mod theme;
 mod ufmt;

@@ -79,6 +79,7 @@ impl SystemCollector {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             update: None,
             addresses: vec![],
+            restart: None,
         };
         os.refine_static(&mut info);
 

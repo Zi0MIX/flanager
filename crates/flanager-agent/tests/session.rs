@@ -38,6 +38,7 @@ impl Collector for Fake {
             agent_version: "test".into(),
             update: None,
             addresses: vec![],
+            restart: None,
         }
     }
 
@@ -1101,5 +1102,117 @@ mod updates {
         push_update(&mut third, &raw, &sig, b"package", |_| {})
             .await
             .unwrap();
+    }
+}
+
+mod restart {
+    use super::*;
+    use flanager_agent::restart::Restarter;
+    use flanager_proto::client::{Target, restart_agent};
+
+    #[tokio::test]
+    async fn an_agent_restarts_only_if_its_viewer_can_come_back() {
+        // Only for its certificates.
+        let env = start("restart", false).await;
+        let config = env.dir.join("agent.toml");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let port = addr.rsplit_once(':').unwrap().1;
+        let good = format!(
+            "[agent]\nhost_id = \"test-agent\"\nlisten = \"{addr}\"\n[tls]\nca_cert = \"ca.crt\"\nserver_cert = \"node.crt\"\nserver_key = \"node.key\"\n"
+        );
+        drop(listener);
+        // Each turn of the loop is one life of the agent process.
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let (path, bind, tls) = (config.clone(), addr.clone(), tls_paths(&env.dir, "node"));
+        let lives = std::thread::spawn(move || {
+            for life in 1..=2 {
+                let fake = Fake {
+                    host_id: "test-agent",
+                    summaries: Default::default(),
+                    details: Default::default(),
+                };
+                let core = AgentCore::start(Box::new(fake), 60, false);
+                let launch = stop.clone();
+                core.shared.accept_restarts(Restarter {
+                    config: path.clone(),
+                    host_id: "test-agent".into(),
+                    started_unix_ms: life,
+                    blocked: (life == 2).then(|| "started by hand".into()),
+                    launch: Arc::new(move |_| {
+                        launch.notify_one();
+                        Ok(())
+                    }),
+                });
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let listener = TcpListener::bind(&bind).await.unwrap();
+                    let acceptor = TlsAcceptor::from(server_config(&tls).unwrap());
+                    let end = async {
+                        stop.notified().await;
+                        // Let the answer out first, as a service manager would.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    };
+                    let limit = Duration::from_secs(20);
+                    let _ = tokio::time::timeout(
+                        limit,
+                        serve(listener, acceptor, core.shared.clone(), end),
+                    )
+                    .await;
+                });
+                rt.shutdown_background();
+            }
+        });
+        let target = Target {
+            host_id: "test-agent".into(),
+            endpoints: vec![addr.clone()],
+            tls: client_config(&tls_paths(&env.dir, "client")).unwrap(),
+            client_name: "t".into(),
+            finder: None,
+        };
+        while target.connect().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // What would leave the machine without an agent this viewer can use.
+        let other = env.dir.join("other");
+        keygen::init_ca(&other, false).unwrap();
+        keygen::issue_node(
+            &other,
+            "test-agent",
+            &other,
+            "node",
+            keygen::Role::Agent,
+            false,
+        )
+        .unwrap();
+        let elsewhere = format!("192.0.2.15:{port}");
+        for (from, to, why) in [
+            ("[tls]", "nonsense = 1\n[tls]", "nonsense"),
+            ("node.key", "gone.key", "gone.key"),
+            ("test-agent", "renamed", "certificate"),
+            (&addr, "127.0.0.1:1", "listen is"),
+            (&addr, &elsewhere, "could not connect again"),
+        ] {
+            std::fs::write(&config, good.replacen(from, to, 1)).unwrap();
+            let e = restart_agent(&target).await.unwrap_err();
+            assert!(e.contains(why), "{to}: {e}");
+        }
+        let foreign = good
+            .replace("ca.crt", "other/ca.crt")
+            .replace("node.", "other/node.");
+        std::fs::write(&config, foreign).unwrap();
+        let e = restart_agent(&target).await.unwrap_err();
+        assert!(e.contains("ca_cert"), "{e}");
+        let conn = target.connect().await.unwrap();
+        assert_eq!(conn.host_info.restart.unwrap().started_unix_ms, 1);
+
+        std::fs::write(&config, &good).unwrap();
+        restart_agent(&target).await.unwrap();
+        let conn = target.connect().await.unwrap();
+        assert_eq!(conn.host_info.restart.unwrap().started_unix_ms, 2);
+        let e = restart_agent(&target).await.unwrap_err();
+        assert_eq!(e, "started by hand");
+        drop(lives);
     }
 }

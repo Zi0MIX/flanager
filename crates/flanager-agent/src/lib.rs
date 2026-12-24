@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 
 pub mod config;
+pub mod restart;
 pub mod server;
 pub mod service;
 pub mod update;
@@ -74,6 +75,10 @@ fn run_with_ready(
         .enable_all()
         .build()
         .map_err(|e| AgentError::Runtime(format!("cannot start runtime: {e}")))?;
+    #[cfg(target_os = "linux")]
+    let service = std::env::var_os("NOTIFY_SOCKET").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let service = stop.is_some();
     rt.block_on(async move {
         let listener = TcpListener::bind(cfg.listen)
             .await
@@ -90,6 +95,8 @@ fn run_with_ready(
         core.shared
             .accept_updates(update::Receiver::system(cfg.allow_updates));
         core.shared.report_addresses(cfg.listen);
+        core.shared
+            .accept_restarts(restart::Restarter::system(&cfg, service));
         if cfg.discoverable {
             // Viewers can still use a fixed address, so this is never fatal.
             let port = cfg.listen.port();
@@ -117,6 +124,15 @@ fn run_with_ready(
         );
         let acceptor = tokio_rustls_acceptor(tls);
         ready()?;
+        #[cfg(target_os = "linux")]
+        if service && service::systemd::unit_outdated(&cfg) {
+            // Started by hand or at boot with settings this unit lacks the
+            // privileges for.
+            info!("setting up the service again: settings that decide about it have changed");
+            if let Err(e) = service::launch_restart(&cfg) {
+                warn!("some changed settings have no effect yet: {e}");
+            }
+        }
         let shutdown = shutdown_signal(stop);
         let r = server::serve(listener, acceptor, core.shared.clone(), shutdown).await;
         core.stop();

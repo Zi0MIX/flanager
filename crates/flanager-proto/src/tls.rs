@@ -127,6 +127,19 @@ pub fn check_own_cert(paths: &TlsPaths, host_id: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", paths.cert.display()))
 }
 
+/// Whether an agent with these files would accept a client that shows `certs`.
+pub fn check_client(paths: &TlsPaths, certs: &[CertificateDer<'_>]) -> Result<(), String> {
+    let roots = load_roots(&paths.ca_cert).map_err(|e| e.to_string())?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (own, chain) = certs.split_first().ok_or("no client certificate")?;
+    verifier
+        .verify_client_cert(own, chain, rustls_pki_types::UnixTime::now())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Client side: verify the agent against `ca_cert` (name = host ID in SAN),
 /// present `cert` for client authentication.
 pub fn client_config(paths: &TlsPaths) -> Result<Arc<ClientConfig>, TlsError> {
@@ -355,6 +368,10 @@ mod tests {
         let wrong_name = check_own_cert(&p.paths("ca", "agent-1"), "agent-2").unwrap_err();
         assert!(wrong_name.contains("agent-1.crt"), "{wrong_name}");
         assert!(check_own_cert(&p.paths("ca", "intruder"), "intruder").is_err());
+        let viewer = load_certs(&p.dir.join("client.crt")).unwrap();
+        check_client(&p.paths("ca", "agent-1"), &viewer).unwrap();
+        assert!(check_client(&p.paths("rogue", "agent-1"), &viewer).is_err());
+        assert!(check_client(&p.paths("ca", "agent-1"), &[]).is_err());
     }
 
     #[test]

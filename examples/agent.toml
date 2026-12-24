@@ -1,14 +1,14 @@
 # flanager agent configuration.
 # Default location: C:\ProgramData\flanager\agent.toml (Windows) or
 # /etc/flanager/agent.toml (Linux). Relative paths resolve against this file's
-# directory.
+# directory. `flanager-agent restart` applies changes, as does "Restart agent" in
+# the desktop app.
 
 [agent]
 # Must match the DNS SAN of server_cert (`flanager keygen node --name ...`).
 host_id = "build-server"
 # Address and port for viewers. "127.0.0.1:9420" accepts connections only from
-# this computer; the address of one network adapter, only through that one. Run
-# `agent install` again after changing it.
+# this computer; the address of one network adapter, only through that one.
 listen = "0.0.0.0:9420"
 # Seconds of 1 Hz summary history kept in memory and sent to new viewers
 # (60..86400).
@@ -22,8 +22,7 @@ full_process_visibility = false
 # Let connected viewers send newer flanager releases, which install as root or
 # SYSTEM. Every release must carry the flanager release signature and be newer
 # than the installed one. Works only when the agent was installed from a
-# package. Off by default. On Linux, run `flanager-agent agent install` after
-# changing it.
+# package. Off by default.
 allow_updates = false
 # Answer viewers of this fleet that look for this host by its ID on the local
 # network (UDP, same port as above). On by default; has no effect when `listen`
@@ -33,7 +32,7 @@ discoverable = true
 # Docker Engine socket. Defaults to /var/run/docker.sock or
 # \\.\pipe\docker_engine (used only when present); "" disables container metrics.
 # On Linux, explicitly setting this socket adds the root-equivalent docker
-# group to the systemd unit on install. Reinstall after changing the setting.
+# group to the systemd unit.
 # docker_endpoint = "/var/run/docker.sock"
 
 [tls]

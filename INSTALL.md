@@ -120,12 +120,12 @@ describes every setting. A plain binary works the same way after `sudo install
 app. From a user-writable directory, `agent install` copies it to
 `/usr/local/lib/flanager`.
 
-Optional settings in `/etc/flanager/agent.toml` (re-run `agent install` after
-changing them):
+Optional settings in `/etc/flanager/agent.toml` (they take effect with `sudo
+flanager-agent restart`, see section 7):
 - `listen = "127.0.0.1:9420"` — accept connections only from this computer, see
   "Agents for this computer only" in section 5.
 - `docker_endpoint = "/var/run/docker.sock"` — opt-in Docker metrics. Adds the
-  root-equivalent `docker` group to the systemd unit. Set `""` and reinstall to
+  root-equivalent `docker` group to the systemd unit. Set `""` and restart to
   disable and remove the group grant.
 - `discoverable = false` — do not answer viewers that look for this host by its
   ID. They then need an address they remember, a DNS name equal to the ID, or
@@ -230,9 +230,9 @@ Special cases:
   tagged guest whose first endpoint is loopback (`127.0.0.1` or `localhost`)
   automatically links under the local machine.
 - **Agents for this computer only**: with `listen = "127.0.0.1:9420"` in
-  `agent.toml`, other machines cannot connect to the agent or find it. Run
-  `agent install` again after changing it; on Windows that also removes the
-  firewall rules. Viewers on the same machine need `endpoints =
+  `agent.toml`, other machines cannot connect to the agent or find it. Apply it
+  with `flanager-agent restart` on that machine; on Windows that also removes
+  the firewall rules. Viewers on the same machine need `endpoints =
   ["127.0.0.1:9420"]` and a client certificate as usual. A viewer elsewhere can
   still go through SSH: `ssh -N -L 9421:127.0.0.1:9420 <host>` and `endpoints =
   ["127.0.0.1:9421"]`.
@@ -279,7 +279,32 @@ sudo systemctl enable --now flanager-sensors.socket
 
 Restart the agent or sign in again to pick up the group membership.
 
-## 7. Update, upgrade and rollback
+## 7. Change settings, update, upgrade and rollback
+
+### Change agent settings
+
+Edit `agent.toml`, then restart the agent in one of these ways. Each applies
+every setting, including those that decide about the privileges of the service
+or, on Windows, the firewall:
+
+- On the machine, as root or from an elevated prompt: `flanager-agent restart`,
+  or `flanager restart` where only the desktop app is on the `PATH`.
+- From a viewer: **Agent > Restart agent** at the top right of the host's page,
+  or `flanager restart --host <id>`. Every client certificate of the fleet may
+  do this, also with `allow_actions = false`: it only applies what an
+  administrator of that machine has written.
+
+If the agent could not start with the new file, it says why and keeps running
+with its old settings. From a viewer it also refuses changes after which that
+viewer could not connect again (another `host_id`, port or CA, or a `listen`
+address it cannot reach). Apply those on the machine itself.
+
+Agents up to 0.2.2 cannot be restarted from a viewer. A plain `systemctl
+restart` or reboot applies all settings as well; on Windows it does not adjust
+the firewall rules after a change of `listen` or `discoverable`.
+
+If a restart does not happen, look in `journalctl -u flanager-restart` (Linux)
+or `C:\ProgramData\flanager\restart.log` (Windows).
 
 ### From the desktop app
 

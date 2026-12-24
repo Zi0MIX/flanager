@@ -388,6 +388,7 @@ mod tests {
                         agent_version: env!("CARGO_PKG_VERSION").into(),
                         update: None,
                         addresses: vec![],
+                        restart: None,
                     },
                 },
             )

@@ -20,18 +20,8 @@ pub struct ProbeArgs {
     /// on the network and at its flanager.toml endpoints.
     #[arg(long)]
     pub host: String,
-    /// Use only these addresses, in priority order, e.g. 192.0.2.15:9420.
-    #[arg(long)]
-    pub endpoint: Vec<String>,
-    /// CA certificate (overrides flanager.toml [tls]).
-    #[arg(long, requires_all = ["cert", "key"])]
-    pub ca: Option<PathBuf>,
-    /// Client certificate.
-    #[arg(long, requires_all = ["ca", "key"])]
-    pub cert: Option<PathBuf>,
-    /// Client private key.
-    #[arg(long, requires_all = ["ca", "cert"])]
-    pub key: Option<PathBuf>,
+    #[command(flatten)]
+    pub access: Access,
     /// Stream full detail frames instead of summaries.
     #[arg(long)]
     pub detail: bool,
@@ -44,6 +34,23 @@ pub struct ProbeArgs {
     /// Stop after this many frames.
     #[arg(long)]
     pub count: Option<u32>,
+}
+
+/// How to reach an agent and prove who is asking.
+#[derive(Args, Debug)]
+pub struct Access {
+    /// Use only these addresses, in priority order, e.g. 192.0.2.15:9420.
+    #[arg(long)]
+    pub endpoint: Vec<String>,
+    /// CA certificate (overrides flanager.toml [tls]).
+    #[arg(long, requires_all = ["cert", "key"])]
+    pub ca: Option<PathBuf>,
+    /// Client certificate.
+    #[arg(long, requires_all = ["ca", "key"])]
+    pub cert: Option<PathBuf>,
+    /// Client private key.
+    #[arg(long, requires_all = ["ca", "cert"])]
+    pub key: Option<PathBuf>,
 }
 
 /// `println!` for text that contains strings from the agent (host names,
@@ -61,17 +68,27 @@ pub(crate) fn printable(s: &str) -> String {
         .collect()
 }
 
-pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
-    let cfg = match config {
-        Some(p) => Some(ClientConfig::load(&p).map_err(|e| (EXIT_CONFIG, e.to_string()))?),
-        None => match flanager_proto::config::default_path() {
-            Some(p) if p.exists() => {
-                Some(ClientConfig::load(&p).map_err(|e| (EXIT_CONFIG, e.to_string()))?)
-            }
-            _ => None,
-        },
-    };
-    let tls = match (&args.ca, &args.cert, &args.key) {
+impl Access {
+    pub fn given(&self) -> bool {
+        !self.endpoint.is_empty() || self.ca.is_some()
+    }
+
+    pub fn target(
+        &self,
+        config: Option<PathBuf>,
+        host: &str,
+        client: &str,
+    ) -> Result<Target, Failure> {
+        let cfg = match config {
+            Some(p) => Some(ClientConfig::load(&p).map_err(|e| (EXIT_CONFIG, e.to_string()))?),
+            None => match flanager_proto::config::default_path() {
+                Some(p) if p.exists() => {
+                    Some(ClientConfig::load(&p).map_err(|e| (EXIT_CONFIG, e.to_string()))?)
+                }
+                _ => None,
+            },
+        };
+        let tls = match (&self.ca, &self.cert, &self.key) {
         (Some(ca), Some(cert), Some(key)) => TlsPaths {
             ca_cert: ca.clone(),
             cert: cert.clone(),
@@ -82,33 +99,37 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
             "no client certificates: pass --ca/--cert/--key or add a [tls] section to flanager.toml".to_string(),
         ))?,
     };
-    let endpoints: Vec<String> = if !args.endpoint.is_empty() {
-        args.endpoint
-            .iter()
-            .map(|e| normalize_endpoint(e))
-            .collect()
-    } else {
-        cfg.as_ref()
-            .and_then(|c| c.hosts.iter().find(|h| h.id == args.host))
-            .map(|h| h.endpoints.clone())
-            .unwrap_or_default()
-    };
-    flanager_proto::tls::validate_host_id(&args.host).map_err(|e| (EXIT_CONFIG, e))?;
-    let client_tls = client_config(&tls).map_err(|e| (EXIT_TLS, e.to_string()))?;
-    let finder = if args.endpoint.is_empty() {
-        let finder = Finder::new(&tls.ca_cert, Finder::default_memory());
-        Some(Arc::new(finder.map_err(|e| (EXIT_TLS, e.to_string()))?))
-    } else {
-        None
-    };
-    let target = Target {
-        host_id: args.host.clone(),
-        endpoints,
-        tls: client_tls,
-        client_name: format!("flanager-probe/{}", env!("CARGO_PKG_VERSION")),
-        finder,
-    };
+        let endpoints: Vec<String> = if !self.endpoint.is_empty() {
+            self.endpoint
+                .iter()
+                .map(|e| normalize_endpoint(e))
+                .collect()
+        } else {
+            cfg.as_ref()
+                .and_then(|c| c.hosts.iter().find(|h| h.id == host))
+                .map(|h| h.endpoints.clone())
+                .unwrap_or_default()
+        };
+        flanager_proto::tls::validate_host_id(host).map_err(|e| (EXIT_CONFIG, e))?;
+        let client_tls = client_config(&tls).map_err(|e| (EXIT_TLS, e.to_string()))?;
+        let finder = if self.endpoint.is_empty() {
+            let finder = Finder::new(&tls.ca_cert, Finder::default_memory());
+            Some(Arc::new(finder.map_err(|e| (EXIT_TLS, e.to_string()))?))
+        } else {
+            None
+        };
+        Ok(Target {
+            host_id: host.to_string(),
+            endpoints,
+            tls: client_tls,
+            client_name: format!("{client}/{}", env!("CARGO_PKG_VERSION")),
+            finder,
+        })
+    }
+}
 
+pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
+    let target = args.access.target(config, &args.host, "flanager-probe")?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

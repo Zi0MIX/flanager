@@ -96,6 +96,9 @@ Configuration templates live in [`examples/`](examples/):
   updated or restarted, its cards show their last readings with a note, for up
   to 30 s; the desktop window reopens by itself if it was drawn by that card. An
   idle laptop GPU is only checked now and then, so that it can power down.
+- **Agent settings**: after editing an agent's `agent.toml`, apply it with
+  **Agent > Restart agent** on the host's page. The agent refuses a file it could
+  not start with, or that would lock this viewer out.
 - **Updates**: the top bar shows when a newer release can be installed. The
   dialog updates this computer and the agents, one agent at a time.
 - **Shortcuts**: `/` search, `Space` pause selected host, `Up`/`Down` switch

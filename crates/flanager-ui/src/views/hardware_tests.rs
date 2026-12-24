@@ -31,6 +31,7 @@ fn host() -> HostState {
         agent_version: "test".into(),
         update: None,
         addresses: vec![],
+        restart: None,
     });
     state
 }

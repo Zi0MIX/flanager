@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 mod import_fleet;
 mod logging;
 mod probe;
+mod restart;
 mod update;
 
 /// Exit codes.
@@ -72,6 +73,8 @@ enum Command {
     },
     /// Connect to one agent and print live data (test client).
     Probe(probe::ProbeArgs),
+    /// Restart the agent so that changes in its agent.toml take effect.
+    Restart(restart::RestartArgs),
     /// Find signed releases and update agents.
     #[cfg_attr(not(feature = "gui"), command(hide = true))]
     #[command(subcommand)]
@@ -236,6 +239,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             logging::init_stderr();
             probe::run(cli.config, p)
         }
+        Some(Command::Restart(r)) => restart::run(cli.config, r),
         Some(Command::Update(u)) => update::run(cli.config, u),
     }
 }

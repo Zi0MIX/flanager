@@ -25,6 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, error, info, warn};
 
+use crate::restart::{Restarter, Viewer};
 use flanager_collect::{Collector, kill_process};
 use flanager_proto::codec::{self, CodecError};
 use flanager_proto::find;
@@ -46,6 +47,9 @@ const CLIENT_SILENCE_LIMIT: Duration = Duration::from_secs(35);
 /// A client that stops reading (hung, suspended) is dropped after a frame
 /// could not be written for this long, instead of holding a slot forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// A restart that was started ends this process within this time. Shorter
+/// than `CLIENT_SILENCE_LIMIT`, so that the viewer still hears about it.
+const RESTART_LIMIT: Duration = Duration::from_secs(25);
 /// Authenticated sessions.
 const MAX_SESSIONS: usize = 64;
 /// Unauthenticated connections still in the TLS handshake, in total and per
@@ -89,6 +93,8 @@ pub struct Shared {
     updates: std::sync::OnceLock<Arc<crate::update::Receiver>>,
     /// The listener, once viewers may be told how to reach this agent.
     listen: std::sync::OnceLock<SocketAddr>,
+    /// Restarts this agent for viewers; unset in tests.
+    restarter: std::sync::OnceLock<Arc<Restarter>>,
     ring: Mutex<HistoryRing>,
     /// Detail interval (ms) requested by each session in Detail mode.
     demand: Mutex<HashMap<u64, u32>>,
@@ -142,6 +148,11 @@ impl Shared {
         let _ = self.listen.set(listen);
     }
 
+    /// Let viewers restart this agent. Call before serving.
+    pub fn accept_restarts(&self, restarter: Restarter) {
+        let _ = self.restarter.set(Arc::new(restarter));
+    }
+
     pub fn history(&self, max: usize) -> Vec<flanager_proto::HostSummary> {
         self.ring.lock().last_n(max)
     }
@@ -171,6 +182,7 @@ impl AgentCore {
             allow_actions,
             updates: std::sync::OnceLock::new(),
             listen: std::sync::OnceLock::new(),
+            restarter: std::sync::OnceLock::new(),
             ring: Mutex::new(HistoryRing::new(ring_secs as usize)),
             demand: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
@@ -673,7 +685,17 @@ where
                         return;
                     };
                     let peer_name = peer.to_string();
-                    match run_session(tls, shared, &peer_name).await {
+                    let (tcp, session) = tls.get_ref();
+                    let viewer = Viewer {
+                        reached: tcp.local_addr().ok(),
+                        certs: session
+                            .peer_certificates()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|c| c.clone().into_owned())
+                            .collect(),
+                    };
+                    match run_session(tls, shared, &peer_name, viewer).await {
                         Ok(()) => debug!("{peer_name}: session closed"),
                         Err(e) if e.is_disconnect() => debug!("{peer_name}: disconnected"),
                         Err(e) => conn_info!("{peer_name}: session ended: {e}"),
@@ -713,7 +735,12 @@ impl Drop for DemandGuard {
 }
 
 /// Drive one authenticated connection.
-pub async fn run_session<S>(stream: S, shared: Arc<Shared>, peer: &str) -> Result<(), CodecError>
+pub async fn run_session<S>(
+    stream: S,
+    shared: Arc<Shared>,
+    peer: &str,
+    viewer: Viewer,
+) -> Result<(), CodecError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -754,6 +781,7 @@ where
     let mut host_info = shared.info.lock().clone();
     // Read for every session: a failed update may not restart the agent.
     host_info.update = shared.updates.get().map(|u| u.describe());
+    host_info.restart = shared.restarter.get().map(|r| r.describe());
     if let Some(&listen) = shared.listen.get() {
         // Read for every session too: addresses change while the agent runs.
         let own = tokio::task::spawn_blocking(move || find::own_addresses(listen));
@@ -781,6 +809,7 @@ where
     let mut last_detail_sent: Option<Instant> = None;
     let mut scan = None;
     let mut incoming: Option<crate::update::Incoming> = None;
+    let mut restarting: Option<Instant> = None;
     let mut last_client_msg = Instant::now();
     let mut silence_check = tokio::time::interval(Duration::from_secs(5));
 
@@ -853,6 +882,29 @@ where
                                 Ok(message) => ServerMsg::ActionResult { ok: true, message },
                                 Err(message) => ServerMsg::ActionResult { ok: false, message },
                             }
+                        };
+                        send(&mut wr, &codec::encode_server(&reply)?).await?;
+                    }
+                    ClientMsg::RestartAgent => {
+                        let result = match shared.restarter.get().cloned() {
+                            Some(r) => {
+                                let viewer = viewer.clone();
+                                tokio::task::spawn_blocking(move || r.request(&viewer))
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("internal error: {e}")))
+                            }
+                            None => Err("this agent cannot restart itself".into()),
+                        };
+                        match &result {
+                            Ok(()) => {
+                                info!("{peer}: restarting with the current configuration file");
+                                restarting = Some(Instant::now());
+                            }
+                            Err(e) => conn_info!("{peer}: restart refused: {e}"),
+                        }
+                        let reply = ServerMsg::ActionResult {
+                            ok: result.is_ok(),
+                            message: result.err().unwrap_or_else(|| "Restarting".into()),
                         };
                         send(&mut wr, &codec::encode_server(&reply)?).await?;
                     }
@@ -938,6 +990,16 @@ where
                 if last_client_msg.elapsed() > CLIENT_SILENCE_LIMIT {
                     info!("{peer}: no messages for {}s, closing", CLIENT_SILENCE_LIMIT.as_secs());
                     return Ok(());
+                }
+                if restarting.is_some_and(|t| t.elapsed() > RESTART_LIMIT) {
+                    restarting = None;
+                    let message = format!(
+                        "the agent was not restarted and runs with its old settings. See {}",
+                        crate::service::RESTART_LOG
+                    );
+                    warn!("{peer}: {message}");
+                    let reply = ServerMsg::ActionResult { ok: false, message };
+                    send(&mut wr, &codec::encode_server(&reply)?).await?;
                 }
                 if let Some(why) = incoming.as_ref().and_then(|i| i.overdue()) {
                     incoming = None;

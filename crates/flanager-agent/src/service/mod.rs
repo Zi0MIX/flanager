@@ -9,6 +9,13 @@ pub mod windows;
 #[cfg(windows)]
 pub mod winsec;
 
+/// Where to look when a restart asked for by a viewer went wrong.
+pub(crate) const RESTART_LOG: &str = if cfg!(windows) {
+    "restart.log next to agent.toml"
+} else {
+    "journalctl -u flanager-restart"
+};
+
 /// Service name on both platforms (`flanager-agent.service` under systemd).
 pub const SERVICE_NAME: &str = "flanager-agent";
 
@@ -82,6 +89,64 @@ pub fn install(opts: &InstallOptions) -> Result<(), ServiceError> {
     {
         let _ = cfg;
         Err(ServiceError::Unsupported)
+    }
+}
+
+/// Restart the registered service so that every setting takes effect.
+///
+/// The service is set up again by the program it runs: that one knows which
+/// privileges and firewall rules its settings need, and changes nothing if it
+/// could not start with them.
+pub fn restart() -> Result<(), ServiceError> {
+    #[cfg(target_os = "linux")]
+    let (program, config) = systemd::prepare_restart()?;
+    #[cfg(windows)]
+    let (program, config) = windows::prepare_restart()?;
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let (program, config): (PathBuf, PathBuf) = return Err(ServiceError::Unsupported);
+    let status = std::process::Command::new(&program)
+        .args(["agent", "install", "--config"])
+        .arg(&config)
+        .status()
+        .map_err(|e| ServiceError::Failed(format!("cannot run {}: {e}", program.display())))?;
+    if status.success() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    windows::start_again()?;
+    // It has printed why.
+    let why = "the agent did not restart with its current settings".to_string();
+    Err(match status.code() {
+        Some(2) => ServiceError::Config(why),
+        _ => ServiceError::Failed(why),
+    })
+}
+
+/// Why the running service cannot have itself restarted.
+pub(crate) fn restart_blocked() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if !systemd::restart_ready() {
+        return Some(
+            "the restart helper is missing; run `flanager-agent agent install` there once".into(),
+        );
+    }
+    None
+}
+
+/// Have the running service restarted from outside; it cannot wait for that.
+pub(crate) fn launch_restart(cfg: &crate::AgentConfig) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        systemd::launch_restart(cfg)
+    }
+    #[cfg(windows)]
+    {
+        windows::launch_restart(cfg)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = cfg;
+        Err(ServiceError::Unsupported.to_string())
     }
 }
 

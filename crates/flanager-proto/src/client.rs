@@ -412,3 +412,61 @@ pub async fn push_update(
         UpdateReply::Send { .. } => Err("unexpected reply from the agent".into()),
     }
 }
+
+/// An agent that has agreed to restart ends the connection within this time,
+/// or says that it is still running.
+const RESTART_LEAVE: Duration = Duration::from_secs(40);
+/// After that it must be back within this time.
+const RESTART_RETURN: Duration = Duration::from_secs(60);
+
+/// Have an agent restart with its current configuration file, and return once
+/// it is back. An agent that could not start with that file, or that this
+/// viewer could not reach afterwards, refuses and keeps running.
+pub async fn restart_agent(agent: &Target) -> Result<(), String> {
+    let mut conn = agent.connect().await.map_err(|e| e.to_string())?;
+    let before = conn
+        .host_info
+        .restart
+        .take()
+        .ok_or("this agent is too old to be restarted from here; update it first")?;
+    if let Some(why) = before.blocked {
+        return Err(why);
+    }
+    conn.send(&ClientMsg::RestartAgent)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut agreed = false;
+    let ended = async {
+        loop {
+            match conn.recv().await {
+                Ok(ServerMsg::ActionResult { ok: true, .. }) => agreed = true,
+                Ok(ServerMsg::ActionResult { message, .. } | ServerMsg::Error { message, .. }) => {
+                    return Err(message);
+                }
+                Ok(_) => {}
+                Err(_) if agreed => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    };
+    tokio::time::timeout(RESTART_LEAVE, ended)
+        .await
+        .unwrap_or_else(|_| Err("the agent did not restart".into()))?;
+
+    let deadline = tokio::time::Instant::now() + RESTART_RETURN;
+    let mut last = "it is still running with its old settings".to_string();
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match agent.connect().await {
+            Ok(conn) => match conn.host_info.restart {
+                Some(now) if now.started_unix_ms == before.started_unix_ms => {}
+                _ => return Ok(()),
+            },
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!(
+        "the agent did not come back within {} seconds: {last}",
+        RESTART_RETURN.as_secs()
+    ))
+}
