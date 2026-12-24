@@ -247,14 +247,21 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
         println!(
             "  - register service '{SERVICE_NAME}' (LocalSystem, automatic start, restart on failure):\n      \"{exe}\" agent --service --config \"{config}\""
         );
-        println!(
-            "  - add inbound firewall rule '{FIREWALL_RULE}' for TCP {port}{} limited to that program",
-            if cfg.discoverable {
-                format!(" and, from the local network, UDP {port}")
-            } else {
-                String::new()
-            }
-        );
+        if cfg.local_only() {
+            println!(
+                "  - remove inbound firewall rule '{FIREWALL_RULE}', if any: only this computer can connect to {}",
+                cfg.listen
+            );
+        } else {
+            println!(
+                "  - add inbound firewall rule '{FIREWALL_RULE}' for TCP {port}{} limited to that program",
+                if cfg.discoverable {
+                    format!(" and, from the local network, UDP {port}")
+                } else {
+                    String::new()
+                }
+            );
+        }
         println!("  - start the service");
         return Ok(());
     }
@@ -378,7 +385,16 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
     );
     // Viewers look for agents only on their own network.
     let rules = [("TCP", "any"), ("UDP", "localsubnet")];
-    for (protocol, from) in &rules[..1 + usize::from(cfg.discoverable)] {
+    let needed = if cfg.local_only() {
+        println!(
+            "only this computer can connect to {}; no firewall rule needed",
+            cfg.listen
+        );
+        0
+    } else {
+        1 + usize::from(cfg.discoverable)
+    };
+    for (protocol, from) in &rules[..needed] {
         match run_cmd(
             "netsh",
             &[

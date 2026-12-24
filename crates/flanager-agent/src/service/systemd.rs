@@ -473,7 +473,14 @@ pub fn install(opts: &InstallOptions, cfg: &AgentConfig) -> Result<(), ServiceEr
             "note: no 'docker' group found; container metrics stay off until Docker is installed and the unit is reinstalled"
         );
     }
-    firewall_hint(cfg.listen.port(), cfg.discoverable);
+    if cfg.local_only() {
+        println!(
+            "only this computer can connect to {}; no firewall change needed",
+            cfg.listen
+        );
+    } else {
+        firewall_hint(cfg.listen.port(), cfg.discoverable);
+    }
     Ok(())
 }
 

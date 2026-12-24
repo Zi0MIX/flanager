@@ -118,6 +118,11 @@ pub fn resolve(base: &Path, p: &Path) -> PathBuf {
 }
 
 impl AgentConfig {
+    /// Whether only programs on this computer can connect.
+    pub fn local_only(&self) -> bool {
+        self.listen.ip().is_loopback()
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = flanager_proto::fsutil::read_text(path, flanager_proto::fsutil::MAX_SMALL_FILE)
             .map_err(|source| ConfigError::Read {
@@ -237,13 +242,17 @@ server_key = "node.key"
         let c = AgentConfig::parse(text, Path::new("agent.toml")).unwrap();
         assert_eq!(c.listen.to_string(), "0.0.0.0:9420");
         assert_eq!(c.ring_buffer_secs, 1800);
-        assert!(c.discoverable);
-        for (from, to) in [
-            ("[tls]", "discoverable = false\n[tls]"),
-            ("[tls]", "listen = \"127.0.0.1:9420\"\n[tls]"),
+        assert!(c.discoverable && !c.local_only());
+        for (setting, local_only) in [
+            ("discoverable = false", false),
+            ("listen = \"192.0.2.15:9420\"", false),
+            ("listen = \"127.0.0.1:9420\"", true),
+            ("listen = \"[::1]:9420\"", true),
         ] {
-            let c = AgentConfig::parse(&text.replace(from, to), Path::new("a.toml")).unwrap();
-            assert!(!c.discoverable, "{to}");
+            let text = text.replace("[tls]", &format!("{setting}\n[tls]"));
+            let c = AgentConfig::parse(&text, Path::new("a.toml")).unwrap();
+            assert!(!c.discoverable, "{setting}");
+            assert_eq!(c.local_only(), local_only, "{setting}");
         }
         assert_eq!(c.docker, DockerEndpoint::Disabled);
         assert_eq!(c.tls.ca_cert, Path::new(".").join("ca.crt"));

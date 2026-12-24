@@ -122,6 +122,8 @@ app. From a user-writable directory, `agent install` copies it to
 
 Optional settings in `/etc/flanager/agent.toml` (re-run `agent install` after
 changing them):
+- `listen = "127.0.0.1:9420"` — accept connections only from this computer, see
+  "Agents for this computer only" in section 5.
 - `docker_endpoint = "/var/run/docker.sock"` — opt-in Docker metrics. Adds the
   root-equivalent `docker` group to the systemd unit. Set `""` and reinstall to
   disable and remove the group grant.
@@ -187,7 +189,7 @@ desktop app.
 This registers the `flanager-agent` LocalSystem service (512 MiB / 50% CPU job
 limit), restricts `node.key` and `C:\ProgramData\flanager`, adds the `flanager
 agent` inbound firewall rules for the configured port (TCP, and UDP from the
-local network), and logs to
+local network; none if `listen` is a loopback address), and logs to
 `C:\ProgramData\flanager\agent.log` (5 MiB + `.1`).
 
 Uninstall from an elevated prompt with
@@ -227,6 +229,13 @@ Special cases:
   `["docker"]` and list its ID in `linked_guests = [...]` on the parent host. A
   tagged guest whose first endpoint is loopback (`127.0.0.1` or `localhost`)
   automatically links under the local machine.
+- **Agents for this computer only**: with `listen = "127.0.0.1:9420"` in
+  `agent.toml`, other machines cannot connect to the agent or find it. Run
+  `agent install` again after changing it; on Windows that also removes the
+  firewall rules. Viewers on the same machine need `endpoints =
+  ["127.0.0.1:9420"]` and a client certificate as usual. A viewer elsewhere can
+  still go through SSH: `ssh -N -L 9421:127.0.0.1:9420 <host>` and `endpoints =
+  ["127.0.0.1:9421"]`.
 - **NVIDIA cards**: flanager loads NVIDIA's library only in a second process of
   its own (`gpu-worker`, on Linux `flanager-gpu`), which comes and goes. Where
   that fails on Windows, all other GPU readings remain and a note says that load

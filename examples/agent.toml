@@ -6,6 +6,9 @@
 [agent]
 # Must match the DNS SAN of server_cert (`flanager keygen node --name ...`).
 host_id = "build-server"
+# Address and port for viewers. "127.0.0.1:9420" accepts connections only from
+# this computer; the address of one network adapter, only through that one. Run
+# `agent install` again after changing it.
 listen = "0.0.0.0:9420"
 # Seconds of 1 Hz summary history kept in memory and sent to new viewers
 # (60..86400).
