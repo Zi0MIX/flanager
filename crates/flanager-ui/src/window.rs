@@ -216,8 +216,11 @@ impl Drop for Window {
 
 /// Show the app until its window is closed.
 pub fn run(create: Create) -> Result<(), UiError> {
+    // Not when an update has started this program: it inherits the variable
+    // from a predecessor that had been restarted long before.
     let restart = std::env::var(RESTART_ENV)
         .ok()
+        .filter(|_| std::env::var_os(flanager_update::elevate::RESTARTED_ENV).is_none())
         .and_then(|v| Restart::decode(&v));
     if let Some(r) = restart {
         wait_for_card(PAUSE * r.losses.clamp(1, MAX_LOSSES) as u32);

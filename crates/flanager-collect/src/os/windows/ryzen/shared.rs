@@ -1,6 +1,6 @@
 //! Session 0 publishes one bounded, pagefile-backed snapshot. Clients can
 //! read it and ring a demand bell. No command, PID or path crosses into SYSTEM.
-use super::{Cached, Monitor, STALE};
+use super::{Cached, HOLD, Monitor};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -89,7 +89,7 @@ fn decode(words: &[AtomicU64], now: u64) -> Option<Cached> {
     let id = words[1].load(SeqCst);
     let len = words[2].load(SeqCst) as usize;
     let age = Duration::from_millis(now.checked_sub(id)?);
-    if id == 0 || age > STALE || !(1..=SIZE - 24).contains(&len) {
+    if id == 0 || age > HOLD || !(1..=SIZE - 24).contains(&len) {
         return None;
     }
     let mut bytes = Vec::with_capacity(len + 7);
@@ -328,13 +328,16 @@ mod tests {
     }
 
     #[test]
-    fn only_complete_fresh_observations_are_read() {
+    fn only_complete_observations_are_read_until_they_expire() {
         let words: Vec<_> = (0..WORDS).map(|_| AtomicU64::new(0)).collect();
         assert!(decode(&words, 42).is_none());
         let sample: super::super::Sample = Ok(Default::default());
         publish(&words, 100, &serde_json::to_vec(&sample).unwrap());
         assert_eq!(decode(&words, 1000).unwrap().id, 100);
-        assert!(decode(&words, 4101).is_none());
+        // Stale, which is for the reader to tell, but not expired.
+        let hold = HOLD.as_millis() as u64;
+        assert_eq!(decode(&words, 100 + hold).unwrap().id, 100);
+        assert!(decode(&words, 101 + hold).is_none());
         assert!(decode(&words, 99).is_none());
         words[0].fetch_add(1, SeqCst);
         assert!(decode(&words, 1000).is_none());

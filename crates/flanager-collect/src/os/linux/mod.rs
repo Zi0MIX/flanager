@@ -199,27 +199,17 @@ impl OsProvider {
         s: &mut HostSummary,
         _elapsed: Option<f64>,
         procs_fresh: bool,
-        _detail_follows: bool,
+        detail_follows: bool,
     ) {
         let (rd, wr) = self.disks.sample();
         s.disk_read_bps = rd;
         s.disk_write_bps = wr;
-        self.read_temps(hwmon::Ask::Cpu, ANSWER_WAIT);
-        s.cpu_temp_c = self.temps.cpu;
-        self.read_drm(gpu::Ask::Summary, ANSWER_WAIT);
-        self.poll_nvml_background();
-        s.set_gpu_load(
-            self.nvml_util
-                .iter()
-                .copied()
-                .chain(self.drm_cards().map(|c| c.util_pct)),
-        );
-        let nvml_vram = self
-            .nvml_vram
-            .iter()
-            .map(|m| (m.map(|m| m.0), m.map(|m| m.1)));
-        (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) =
-            vram_totals(nvml_vram.chain(self.drm_cards().map(|c| c.vram)));
+        if !detail_follows {
+            self.read_temps(hwmon::Ask::Cpu, ANSWER_WAIT);
+            self.read_drm(gpu::Ask::Summary, ANSWER_WAIT);
+            self.poll_nvml_background();
+            self.sum_up(s);
+        }
         if let Some(d) = &self.docker {
             s.container_running = d.running_count();
         }
@@ -305,6 +295,12 @@ impl OsProvider {
                 .map(|pm| !power::poll_allowed(pm, now, true))
                 .collect();
             let nv = self.nvml.sample(&|pid| pids.contains(&pid), &asleep);
+            for (i, g) in nv.devices.iter().enumerate() {
+                self.nvml_util[i] = g.util_pct;
+                if !asleep[i] {
+                    self.nvml_vram[i] = g.vram_used_bytes.zip(g.vram_total_bytes);
+                }
+            }
             for (i, dev) in self.nvml.devices().iter().enumerate() {
                 if asleep[i] {
                     d.notes.push(asleep_note(&dev.name));
@@ -358,25 +354,33 @@ impl OsProvider {
                 d.notes
                     .extend(self.drm_cards().map(|c| silent_note(&c.name, since)));
             }
+        } else {
+            // One may be plugged in.
+            self.read_drm(gpu::Ask::Summary, ANSWER_WAIT);
         }
-        if d.gpus.iter().any(|g| g.util_pct.is_some()) {
-            d.summary.set_gpu_load(d.gpus.iter().map(|g| g.util_pct));
-        }
-        let (used, total) = vram_totals(
-            d.gpus
-                .iter()
-                .map(|g| (g.vram_used_bytes, g.vram_total_bytes)),
-        );
-        if used.is_some() {
-            (
-                d.summary.gpu_vram_used_bytes,
-                d.summary.gpu_vram_total_bytes,
-            ) = (used, total);
-        }
+        self.sum_up(&mut d.summary);
     }
 }
 
 impl OsProvider {
+    /// The host-level figures, from the latest readings of either tier.
+    fn sum_up(&self, s: &mut HostSummary) {
+        s.cpu_temp_c = self.temps.cpu;
+        let drm = self.drm_cards();
+        s.set_gpu_load(
+            self.nvml_util
+                .iter()
+                .copied()
+                .chain(drm.map(|c| c.util_pct)),
+        );
+        let nvml_vram = self
+            .nvml_vram
+            .iter()
+            .map(|m| (m.map(|m| m.0), m.map(|m| m.1)));
+        (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) =
+            vram_totals(nvml_vram.chain(self.drm_cards().map(|c| c.vram)));
+    }
+
     /// Refresh `nvml_util` and `nvml_vram` for the summary tier, honoring
     /// runtime PM: suspended devices count as idle (keeping their last VRAM
     /// reading) and power-managed ones are read only occasionally.
@@ -386,7 +390,8 @@ impl OsProvider {
         for (i, pm) in self.nvml_pm.iter_mut().enumerate() {
             if pm.as_ref().is_some_and(power::RuntimePm::asleep) {
                 self.nvml_util[i] = Some(0.0);
-            } else if power::poll_allowed(pm, now, false) {
+            } else if !self.nvml.ready() || power::poll_allowed(pm, now, false) {
+                // Without a worker, this only returns the last readings.
                 due.push(i);
             }
         }

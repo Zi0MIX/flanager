@@ -88,9 +88,10 @@ Rules:
   user other than `root`.
 - `agent install` does not modify `firewalld` or `ufw`. Open TCP 9420 manually
   and restrict it to trusted viewer IPs when possible. TCP carries the
-  authenticated connection. Open UDP 9420 as well, for the trusted local subnet
-  only, if viewers are to find the host by its ID; without it they need its
-  address in `endpoints`.
+  authenticated connection. Open UDP 9420 for trusted local subnets as well, so
+  that viewers find the host by its ID. Without it they can still use an
+  address they remember or a DNS name equal to the ID; if there is neither, set
+  `endpoints`. This also applies when upgrading from 0.2.2 or older.
 
 With the package and the host's `pki/<host-id>` files in the current directory:
 
@@ -125,8 +126,9 @@ changing them):
   root-equivalent `docker` group to the systemd unit. Set `""` and reinstall to
   disable and remove the group grant.
 - `discoverable = false` — do not answer viewers that look for this host by its
-  ID. They then need `endpoints` or an address they remember. Remove the
-  setting before going back to 0.2.2 or older, which reject it.
+  ID. They then need an address they remember, a DNS name equal to the ID, or
+  `endpoints`. Remove the setting before going back to 0.2.2 or older, which
+  reject it.
 - `full_process_visibility = true` — grants `CAP_DAC_READ_SEARCH` (allows
   reading any file) so other users' per-process disk I/O and GPU usage appear.
 - `allow_actions = true` — grants `CAP_KILL` for remote process termination.
@@ -342,11 +344,12 @@ flanager ryzen
 ```
 
 Troubleshooting notes:
-- `probe` prints the address it used. If a host is only reached through
-  `endpoints`, its search by ID fails: check that UDP 9420 is open on the agent,
-  that both machines are on the same network, and that the Wi-Fi does not
-  isolate its clients. On a viewer whose own firewall drops answers to
-  broadcasts (`ufw` does), allow UDP from port 9420 of the local network.
+- `probe` prints the address it used. If a host on the same LAN is only reached
+  with `--endpoint` or `endpoints`, nobody answered the search for its ID: check
+  that UDP 9420 is open on the agent, that both machines are in the same IPv4
+  subnet, and that the Wi-Fi does not isolate its clients. On a viewer whose own
+  firewall drops answers to broadcasts (`ufw` does), allow UDP from port 9420 of
+  the local subnet.
 - If LAN probes succeed and Tailscale probes time out, check your tailnet ACL
   policy for TCP 9420.
 - Windows GUI smoke tests fail inside non-interactive SSH sessions; verify the

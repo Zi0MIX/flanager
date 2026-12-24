@@ -209,9 +209,20 @@ fn usable(ip: IpAddr) -> bool {
 /// Bridges for containers and guests on this machine. Many hosts have the
 /// same addresses there, and nobody outside can reach them.
 fn is_bridge(name: &str) -> bool {
-    ["docker", "br-", "veth", "virbr", "cni", "flannel", "podman"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "cni",
+        "flannel",
+        "podman",
+        // Windows' own. Other `vEthernet` adapters may be the way to the LAN.
+        "vEthernet (WSL",
+        "vEthernet (Default Switch",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
 }
 
 /// Whether a listener on `listen` accepts connections to every IPv4 address of
@@ -443,6 +454,8 @@ mod tests {
             let a: SocketAddr = a.parse().unwrap();
             assert!(a.is_ipv4() && usable(a.ip()) && a.port() == 9421, "{a}");
         }
+        assert!(is_bridge("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(!is_bridge("vEthernet (External)") && !is_bridge("Ethernet"));
         let any_v4 = |a: &String| a.parse::<SocketAddr>().unwrap().is_ipv4();
         if cfg!(windows) {
             assert!(!at("[::]:9421").iter().any(any_v4), "IPv6 only");

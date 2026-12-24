@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
 use super::kmt::{self, PciAddress};
 use super::sleep::{Access, Device, Rest};
-use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader};
+use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader, Request};
 use crate::gpu::nvml::Awake;
 use crate::gpu::worker::NvmlMonitor;
 
@@ -38,6 +38,12 @@ pub enum Tier {
     Detail,
 }
 
+impl Request for Tier {
+    fn kind(&self) -> u8 {
+        *self as u8
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Card {
     pub name: String,
@@ -54,6 +60,8 @@ pub struct Card {
     pub frozen: Option<Instant>,
     /// Since when only temperature and power have not been answered.
     pub sensors_silent: Option<Instant>,
+    /// NVML could not be asked, so load from CUDA programs may be missing.
+    pub cuda_unknown: bool,
 }
 
 impl Card {
@@ -98,6 +106,7 @@ struct Slot {
     /// Asks for temperature and power, by LUID.
     sensors: DeviceThread<u64, (Option<f32>, Option<f32>)>,
     sensors_silent: Option<Instant>,
+    cuda_unknown: bool,
 }
 
 struct Cards {
@@ -182,6 +191,7 @@ impl Cards {
                     access: s.access,
                     frozen: None,
                     sensors_silent: s.sensors_silent.filter(|_| s.access == Access::Open),
+                    cuda_unknown: s.cuda_unknown && s.access != Access::Down,
                 }
             })
             .collect();
@@ -249,12 +259,27 @@ impl Cards {
         // A card counts as looked at when NVML has answered for it, or when
         // there is no answer to expect: reading its sensors on and on would
         // keep it awake.
+        // Look again when the next worker may do better.
         let fresh = self.nvml.take_fresh();
+        let next = self.nvml.next_start(now);
         for (i, s) in self.slots.iter_mut().enumerate() {
+            if s.access != Access::Open {
+                continue;
+            }
             let expected = s.adapter.nvidia
                 && (self.nvml.starting() || self.nvml.ready() && slots.contains(&Some(i)));
-            if tier == Tier::Detail && s.access == Access::Open && !expected {
-                s.rest.unanswered(now, vram_in_use(pdh, &s.adapter));
+            // The last readings will do for a while.
+            let held = slots
+                .iter()
+                .position(|slot| *slot == Some(i))
+                .is_some_and(|d| {
+                    let since = self.nvml.silent_since(d);
+                    since.is_none_or(|t| now.saturating_duration_since(t) < HOLD)
+                });
+            s.cuda_unknown = s.adapter.nvidia && !held && !self.nvml.starting();
+            if tier == Tier::Detail && !expected {
+                let next = next.filter(|_| s.adapter.nvidia);
+                s.rest.unanswered(now, vram_in_use(pdh, &s.adapter), next);
             }
         }
         let mut held = Vec::new();
@@ -345,6 +370,7 @@ fn enumerate() -> Vec<Slot> {
                     Box::new(kmt::temperature_and_power)
                 }),
                 sensors_silent: None,
+                cuda_unknown: false,
             }
         })
         .collect()

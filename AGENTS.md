@@ -155,7 +155,8 @@ only tested; a manual run of the workflow also builds the packages.
     programs, which Windows' counters can miss entirely.
   - Reads that end up in a driver go through a `DeviceThread` (`device.rs`), so
     that a call which never returns does not hold up the sampler. Each graphics
-    card has its own; on Linux all temperature sensors share one.
+    card has its own for its readings; on Linux all temperature sensors share
+    one, as do the listing of DRM cards and `fdinfo`.
   - Vendor libraries can crash the process they are loaded in, for example when
     their driver is updated. Load them only in a helper process, as NVML in
     `gpu-worker` (`gpu/worker.rs`) and PawnIO in `ryzen-worker`. A program that
@@ -163,7 +164,8 @@ only tested; a manual run of the workflow also builds the packages.
     object limits its number of processes (`service/winsec.rs`); raise it by two
     for any new helper, so that a stuck one can be replaced.
   - NVML wakes every card it opens. `gpu-worker` is told which ones are awake
-    and opens no others.
+    and opens no others. If NVML counts other cards than the system, it cannot
+    tell which is which and opens all.
   - Drivers and adapters may come, go and change while flanager runs.
 - Keep **Hardware** view card and row heights stable when optional readings or
   status banners appear/disappear so scroll position does not jump (covered by

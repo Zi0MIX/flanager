@@ -315,14 +315,24 @@ impl OsProvider {
         d.notes.extend(cards.iter().filter_map(|c| match c.access {
             Access::Open => None,
             Access::Down => Some(crate::gpu::asleep_note(&c.name)),
+            Access::Resting if c.cuda_unknown => None,
             Access::Resting => Some(format!(
-                "{} is idle; it is checked once a minute, so that it can power down. Temperature and power may be that old.",
+                "{} is idle; it is checked once a minute, so that it can power down. Its temperature and power are up to a minute old.",
                 c.name
             )),
             Access::Unsure => Some(format!(
                 "{}: Windows does not tell whether it is powered down, so it is left alone; load from CUDA programs may be missing.",
                 c.name
             )),
+        }));
+        let unknown = cards
+            .iter()
+            .filter(|c| c.cuda_unknown && c.frozen.is_none() && c.access != Access::Unsure);
+        d.notes.extend(unknown.map(|c| {
+            format!(
+                "{}: NVIDIA's library is not answering, so load from CUDA programs may be missing.",
+                c.name
+            )
         }));
         d.notes.extend(gpu_notes(&gpus, &d.processes));
         d.gpus = gpus;

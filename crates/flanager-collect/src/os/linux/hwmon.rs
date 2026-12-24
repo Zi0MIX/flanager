@@ -50,6 +50,12 @@ pub(super) enum Ask {
     All(HashSet<String>),
 }
 
+impl crate::device::Request for Ask {
+    fn kind(&self) -> u8 {
+        matches!(self, Self::All(_)) as u8
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Temperatures {
     pub cpu: Option<f32>,

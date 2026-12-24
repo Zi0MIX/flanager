@@ -51,6 +51,8 @@ pub struct Rest {
     sleeps: bool,
     /// The last answer from the driver: when, and the memory in use then.
     checked: Option<(Instant, u64)>,
+    /// Check again before [`CHECK`] is over.
+    sooner: Option<Duration>,
     /// When the driver last reported any load.
     busy: Option<Instant>,
     /// A compute program had the card open. It cannot power down then, and
@@ -89,7 +91,7 @@ impl Rest {
         if self.compute
             || self.busy.is_some_and(|t| since(t) < BUSY)
             || vram.abs_diff(vram_then) >= VRAM_CHANGE
-            || since(at) >= CHECK
+            || since(at) >= self.sooner.unwrap_or(CHECK)
         {
             Access::Open
         } else {
@@ -98,14 +100,17 @@ impl Rest {
     }
 
     /// The driver was asked, or there is nobody to ask, and nothing is known
-    /// about its load. What was known of it before stands.
-    pub fn unanswered(&mut self, now: Instant, vram: u64) {
+    /// about its load. What was known of it before stands. `next` is when
+    /// there may be an answer.
+    pub fn unanswered(&mut self, now: Instant, vram: u64, next: Option<Duration>) {
         self.checked = Some((now, vram));
+        self.sooner = next.filter(|d| *d < CHECK);
     }
 
     /// The driver has answered.
     pub fn answered(&mut self, now: Instant, vram: u64, load: bool, compute: bool) {
         self.checked = Some((now, vram));
+        self.sooner = None;
         self.compute = compute;
         if load {
             self.busy = Some(now);
@@ -277,14 +282,19 @@ mod tests {
     fn a_driver_without_answers_does_not_keep_the_card_awake() {
         let t = Instant::now();
         let mut r = Rest::default();
-        r.unanswered(t, 0);
+        r.unanswered(t, 0, None);
         assert_eq!(
             r.access(t + s(1), true, Some(false), false, 0),
             Access::Resting
         );
-        // Unless a compute program was seen on it.
+        // NVML's next attempt is due earlier than the usual check.
+        r.unanswered(t, G, Some(s(5)));
+        let at = |r: &mut Rest, n| r.access(t + s(n), true, Some(false), false, G);
+        assert_eq!(at(&mut r, 4), Access::Resting);
+        assert_eq!(at(&mut r, 5), Access::Open);
+        // A compute program was seen on it.
         r.answered(t + s(2), 0, false, true);
-        r.unanswered(t + s(3), 0);
+        r.unanswered(t + s(3), 0, None);
         assert_eq!(
             r.access(t + s(4), true, Some(false), false, 0),
             Access::Open
@@ -336,7 +346,11 @@ mod tests {
     fn every_graphics_card_has_a_power_state() {
         for adapter in super::super::gpu::enum_adapters() {
             if let Some(pci) = super::super::kmt::pci_address(adapter.luid) {
-                let device = Device::display_adapter(pci).expect("same address");
+                // A driver that is just being installed has none.
+                let Some(device) = Device::display_adapter(pci) else {
+                    eprintln!("{} has no device", adapter.name);
+                    continue;
+                };
                 assert!(device.powered_down().is_some());
             }
         }

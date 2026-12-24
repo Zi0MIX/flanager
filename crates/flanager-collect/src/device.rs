@@ -19,6 +19,8 @@ pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(1);
 /// The first answer includes opening the device and has nothing to fall back
 /// on, so it may take longer.
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(5);
+/// An answer that comes after its wait is still worth showing for this long.
+const LATE: Duration = Duration::from_secs(5);
 /// Pause before a reader that panicked is started again.
 const RESTART: Duration = Duration::from_secs(5);
 
@@ -36,32 +38,44 @@ pub(crate) fn helpers_enabled() -> bool {
     HELPERS.load(Ordering::Relaxed)
 }
 
+/// What a [`DeviceThread`] can be asked.
+pub(crate) trait Request: Send + 'static {
+    /// Requests of the same kind have answers that can stand in for each
+    /// other.
+    fn kind(&self) -> u8 {
+        0
+    }
+}
+
 /// Answers requests; built on the thread it runs on.
 pub(crate) type Reader<Rq, Rs> = Box<dyn FnMut(Rq) -> Rs>;
+
+/// Requests, and answers with the time they were given.
+type Link<Rq, Rs> = (mpsc::Sender<Rq>, mpsc::Receiver<(Instant, Rs)>);
 
 pub(crate) struct DeviceThread<Rq, Rs> {
     name: &'static str,
     open: fn() -> Reader<Rq, Rs>,
-    link: Option<(mpsc::Sender<Rq>, mpsc::Receiver<Rs>)>,
+    link: Option<Link<Rq, Rs>>,
     start_at: Instant,
-    /// The last request has not been answered yet.
-    busy: bool,
+    /// The kind of the last request, if it has not been answered yet.
+    busy: Option<u8>,
 }
 
-impl<Rq: Send + 'static, Rs: Send + 'static> DeviceThread<Rq, Rs> {
+impl<Rq: Request, Rs: Send + 'static> DeviceThread<Rq, Rs> {
     pub fn new(name: &'static str, open: fn() -> Reader<Rq, Rs>) -> Self {
         Self {
             name,
             open,
             link: None,
             start_at: Instant::now(),
-            busy: false,
+            busy: None,
         }
     }
 
     /// The answer to `request`, or `None` when the device does not give one
-    /// within `wait`. While an earlier request is still stuck, returns at
-    /// once.
+    /// within `wait`. A device that always takes longer is one answer behind.
+    /// While an earlier request is still stuck, returns at once.
     pub fn ask(&mut self, request: Rq, wait: Duration) -> Option<Rs> {
         if self.link.is_none() {
             if Instant::now() < self.start_at {
@@ -70,12 +84,13 @@ impl<Rq: Send + 'static, Rs: Send + 'static> DeviceThread<Rq, Rs> {
             self.start();
         }
         let (tx, rx) = self.link.as_ref()?;
-        if self.busy {
+        let kind = request.kind();
+        let mut late = None;
+        if let Some(asked) = self.busy {
             match rx.try_recv() {
-                // Too late to be current; ask again.
-                Ok(_) => {
-                    tracing::info!("{}: answering again", self.name);
-                    self.busy = false;
+                Ok((at, answer)) => {
+                    late = (asked == kind && at.elapsed() < LATE).then_some(answer);
+                    self.busy = None;
                 }
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => return self.stopped(),
@@ -85,11 +100,13 @@ impl<Rq: Send + 'static, Rs: Send + 'static> DeviceThread<Rq, Rs> {
             return self.stopped();
         }
         match rx.recv_timeout(wait) {
-            Ok(answer) => Some(answer),
+            Ok((_, answer)) => Some(answer),
             Err(RecvTimeoutError::Timeout) => {
-                self.busy = true;
-                tracing::warn!("{}: no answer within {wait:?}", self.name);
-                None
+                self.busy = Some(kind);
+                if late.is_none() {
+                    tracing::warn!("{}: no answer within {wait:?}", self.name);
+                }
+                late
             }
             Err(RecvTimeoutError::Disconnected) => self.stopped(),
         }
@@ -104,12 +121,13 @@ impl<Rq: Send + 'static, Rs: Send + 'static> DeviceThread<Rq, Rs> {
             .spawn(move || {
                 let mut read = open();
                 for request in requests {
-                    if answers.send(read(request)).is_err() {
+                    let answer = read(request);
+                    if answers.send((Instant::now(), answer)).is_err() {
                         break;
                     }
                 }
             });
-        self.busy = false;
+        self.busy = None;
         match spawned {
             Ok(_) => self.link = Some((tx, rx)),
             Err(e) => {
@@ -133,24 +151,47 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(20);
 
+    /// How long the "driver" blocks, and the kind of the request.
+    struct Block(u64, u8);
+
+    impl Request for Block {
+        fn kind(&self) -> u8 {
+            self.1
+        }
+    }
+
+    impl Request for u32 {}
+
+    fn blocking() -> Reader<Block, u64> {
+        Box::new(|Block(ms, _)| {
+            std::thread::sleep(Duration::from_millis(ms));
+            ms
+        })
+    }
+
     #[test]
     fn a_stuck_device_costs_one_short_wait_and_recovers() {
-        // Each request says how long the "driver" blocks.
-        let mut d = DeviceThread::new("test", || {
-            Box::new(|ms: u64| {
-                std::thread::sleep(Duration::from_millis(ms));
-                ms
-            })
-        });
-        assert_eq!(d.ask(0, LONG), Some(0));
-        assert_eq!(d.ask(1500, Duration::from_millis(20)), None);
+        let mut d = DeviceThread::new("test", blocking);
+        assert_eq!(d.ask(Block(0, 0), LONG), Some(0));
+        assert_eq!(d.ask(Block(600, 0), Duration::from_millis(10)), None);
         // Still stuck: no further waiting, whatever the limit.
         let t = Instant::now();
-        assert_eq!(d.ask(1, LONG), None);
-        assert!(t.elapsed() < Duration::from_millis(1000));
-        // The late answer is dropped, never mistaken for the current one.
-        std::thread::sleep(Duration::from_millis(2000));
-        assert_eq!(d.ask(2, LONG), Some(2));
+        assert_eq!(d.ask(Block(1, 0), LONG), None);
+        assert!(t.elapsed() < Duration::from_millis(400));
+        // Once it answers, a current answer is preferred to the late one.
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(d.ask(Block(2, 0), LONG), Some(2));
+    }
+
+    #[test]
+    fn a_slow_device_is_one_answer_behind() {
+        let short = Duration::from_millis(10);
+        let mut d = DeviceThread::new("test", blocking);
+        assert_eq!(d.ask(Block(200, 0), short), None);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(d.ask(Block(201, 0), short), Some(200));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(d.ask(Block(202, 1), short), None, "another kind");
     }
 
     #[test]

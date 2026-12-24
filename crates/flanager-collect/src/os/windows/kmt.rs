@@ -58,6 +58,9 @@ impl Drop for Handle {
     }
 }
 
+/// The LUID to pass to [`temperature_and_power`].
+impl crate::device::Request for u64 {}
+
 pub fn pci_address(luid: u64) -> Option<PciAddress> {
     // SAFETY: the structure documented for this query.
     let a: D3DKMT_ADAPTERADDRESS = unsafe { Handle::open(luid)?.query(KMTQAITYPE_ADAPTERADDRESS) }?;

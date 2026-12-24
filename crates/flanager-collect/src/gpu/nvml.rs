@@ -17,6 +17,8 @@
 //!   unavailable, so per-process VRAM is `None` there (never `0`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use flanager_proto::types::GpuStats;
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
@@ -24,6 +26,14 @@ use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::struct_wrappers::device::ProcessInfo;
 use serde::{Deserialize, Serialize};
+
+use crate::device::{DeviceThread, Reader, Request};
+
+/// Longest wait for a card to open, or for the answer of a single one. No
+/// shorter than what the parent waits for a reply.
+const OPEN_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for each of several cards. A waking one takes a second or two.
+const DEVICE_WAIT: Duration = Duration::from_secs(2);
 
 /// Per-process GPU usage, merged over all NVIDIA devices.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -117,6 +127,16 @@ pub(super) struct RawDevice {
     pub(super) compute: bool,
 }
 
+impl From<RawDevice> for Quick {
+    fn from(d: RawDevice) -> Self {
+        Self {
+            util_pct: d.stats.util_pct,
+            memory: d.stats.vram_used_bytes.zip(d.stats.vram_total_bytes),
+            compute: d.compute,
+        }
+    }
+}
+
 impl RawDevice {
     /// A device that has not been read yet.
     pub(super) fn unread(info: &DeviceInfo) -> Self {
@@ -180,11 +200,8 @@ struct DeviceProcs {
     vram: Option<HashMap<u32, Option<u64>>>,
 }
 
-#[derive(Debug)]
+/// What one device can do, and how far its process samples have been read.
 struct DeviceState {
-    /// NVML's own number.
-    index: u32,
-    info: DeviceInfo,
     /// Newest `nvmlDeviceGetProcessUtilization` sample timestamp seen.
     last_seen_ts: u64,
     proc_util_ok: bool,
@@ -194,45 +211,170 @@ struct DeviceState {
     power_ok: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Want {
+    Open,
+    Quick,
+    Full,
+}
+
+/// A request to the thread of one device.
+struct Call {
+    nvml: Arc<nvml_wrapper::Nvml>,
+    /// NVML's own number.
+    index: u32,
+    want: Want,
+}
+
+impl Request for Call {
+    fn kind(&self) -> u8 {
+        self.want as u8
+    }
+}
+
+/// What a device answers; nothing in it when it fails.
+#[derive(Default)]
+struct Answer {
+    info: Option<DeviceInfo>,
+    raw: RawDevice,
+    alive: bool,
+}
+
+fn open_device() -> Reader<Call, Answer> {
+    let mut state = DeviceState {
+        last_seen_ts: 0,
+        proc_util_ok: true,
+        compute_ok: true,
+        graphics_ok: true,
+        temp_ok: true,
+        power_ok: true,
+    };
+    Box::new(move |call| {
+        let Ok(dev) = call.nvml.device_by_index(call.index) else {
+            return Answer::default();
+        };
+        match call.want {
+            Want::Open => Answer {
+                info: describe(&dev, call.index),
+                ..Default::default()
+            },
+            Want::Quick => read_quick(&dev),
+            Want::Full => read_full(&dev, &mut state),
+        }
+    })
+}
+
+/// `None` while the driver cannot tell which card this is.
+fn describe(dev: &nvml_wrapper::Device<'_>, index: u32) -> Option<DeviceInfo> {
+    let pci = dev.pci_info();
+    if !answers(&pci) {
+        return None;
+    }
+    Some(DeviceInfo {
+        name: dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {index}")),
+        bus_id: pci.ok().map(|p| p.bus_id),
+        power_limit_watts: if cfg!(windows) {
+            power_limit(dev)
+        } else {
+            None
+        },
+    })
+}
+
+fn read_quick(dev: &nvml_wrapper::Device<'_>) -> Answer {
+    let util = dev.utilization_rates();
+    let mem = dev.memory_info();
+    let mut out = Answer {
+        alive: answers(&util) || answers(&mem),
+        ..Default::default()
+    };
+    out.raw.stats.util_pct = util.ok().map(|u| u.gpu as f32);
+    if let Ok(m) = mem {
+        out.raw.stats.vram_used_bytes = Some(m.used);
+        out.raw.stats.vram_total_bytes = Some(m.total);
+    }
+    out.raw.compute = cfg!(windows)
+        && compute_only(
+            dev.running_compute_processes().ok().as_deref(),
+            dev.running_graphics_processes().ok().as_deref(),
+        );
+    out
+}
+
+fn read_full(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) -> Answer {
+    let util = dev.utilization_rates();
+    let mem = dev.memory_info();
+    let mut out = Answer {
+        alive: answers(&util) || answers(&mem),
+        ..Default::default()
+    };
+    let stats = &mut out.raw.stats;
+    stats.util_pct = util.ok().map(|u| u.gpu as f32);
+    if let Ok(m) = mem {
+        stats.vram_used_bytes = Some(m.used);
+        stats.vram_total_bytes = Some(m.total);
+    }
+    if state.temp_ok {
+        match dev.temperature(TemperatureSensor::Gpu) {
+            Ok(t) => stats.temp_c = Some(t as f32),
+            Err(e) => state.temp_ok = !is_permanent(&e),
+        }
+    }
+    if state.power_ok {
+        match dev.power_usage() {
+            Ok(mw) => stats.power_watts = Some(mw as f32 / 1000.0),
+            Err(e) => state.power_ok = !is_permanent(&e),
+        }
+    }
+    (out.raw.procs, out.raw.compute) = read_device_procs(dev, state);
+    out
+}
+
+struct Device {
+    index: u32,
+    info: DeviceInfo,
+    /// Of its own, so that a card which hangs does not hold up the others.
+    reader: DeviceThread<Call, Answer>,
+}
+
 pub(super) struct Nvml {
-    nvml: nvml_wrapper::Nvml,
-    devices: Vec<DeviceState>,
+    nvml: Arc<nvml_wrapper::Nvml>,
+    devices: Vec<Device>,
+    /// A card could not be opened.
+    pub incomplete: bool,
 }
 
 impl Nvml {
     /// Load NVML and open the cards that are `awake` (which wakes a card, but
     /// none other), or say why there is nothing to read.
     pub fn load(awake: &Awake) -> Result<Self, String> {
-        let nvml = load().map_err(|e| e.to_string())?;
+        let nvml = Arc::new(load().map_err(|e| e.to_string())?);
         let count = nvml.device_count().map_err(|e| e.to_string())?;
-        let devices: Vec<DeviceState> = awake
-            .indices(count)
-            .into_iter()
-            .map(|i| {
-                let dev = nvml.device_by_index(i);
-                let dev = dev.as_ref().ok();
-                DeviceState {
-                    index: i,
-                    info: DeviceInfo {
-                        name: dev
-                            .and_then(|d| d.name().ok())
-                            .unwrap_or_else(|| format!("NVIDIA GPU {i}")),
-                        bus_id: dev.and_then(|d| d.pci_info().ok()).map(|p| p.bus_id),
-                        power_limit_watts: dev.filter(|_| cfg!(windows)).and_then(power_limit),
-                    },
-                    last_seen_ts: 0,
-                    proc_util_ok: true,
-                    compute_ok: true,
-                    graphics_ok: true,
-                    temp_ok: true,
-                    power_ok: true,
-                }
+        let indices = awake.indices(count);
+        let devices: Vec<Device> = indices
+            .iter()
+            .filter_map(|&index| {
+                let mut reader = DeviceThread::new("gpu-device", open_device);
+                let call = Call {
+                    nvml: nvml.clone(),
+                    index,
+                    want: Want::Open,
+                };
+                Some(Device {
+                    index,
+                    info: reader.ask(call, OPEN_WAIT)?.info?,
+                    reader,
+                })
             })
             .collect();
         if devices.is_empty() {
-            return Err("NVML reports no devices".into());
+            return Err("NVML opens no device".into());
         }
-        Ok(Self { nvml, devices })
+        Ok(Self {
+            nvml,
+            incomplete: devices.len() < indices.len(),
+            devices,
+        })
     }
 
     /// The open devices in NVML index order. Requests number them like this.
@@ -241,72 +383,59 @@ impl Nvml {
     }
 
     /// Utilization and memory of the listed devices: two cheap calls each.
-    pub fn quick(&self, indices: &[usize]) -> Result<Vec<Quick>, DriverLost> {
-        let mut health = Health::default();
-        let out = indices
-            .iter()
-            .map(|&idx| {
-                let state = self.devices.get(idx);
-                let Some(dev) = state.and_then(|s| self.nvml.device_by_index(s.index).ok()) else {
-                    health.add(false);
-                    return Quick::default();
-                };
-                let util = dev.utilization_rates();
-                let mem = dev.memory_info();
-                health.add(answers(&util) || answers(&mem));
-                Quick {
-                    util_pct: util.ok().map(|u| u.gpu as f32),
-                    memory: mem.ok().map(|m| (m.used, m.total)),
-                    compute: cfg!(windows)
-                        && compute_only(
-                            dev.running_compute_processes().ok().as_deref(),
-                            dev.running_graphics_processes().ok().as_deref(),
-                        ),
-                }
-            })
-            .collect();
-        health.check(out)
+    pub fn quick(&mut self, indices: &[usize]) -> Result<Vec<Quick>, DriverLost> {
+        let raw = self.ask(indices, Want::Quick)?;
+        Ok(raw.into_iter().map(Quick::from).collect())
     }
 
     /// Sample every device, leaving those marked `true` in `asleep` untouched
     /// (querying would wake them): they are reported idle with no other
     /// readings.
     pub fn sample(&mut self, asleep: &[bool]) -> Result<Vec<RawDevice>, DriverLost> {
+        let awake: Vec<usize> = (0..self.devices.len())
+            .filter(|&i| !asleep.get(i).copied().unwrap_or(false))
+            .collect();
+        let mut out: Vec<RawDevice> = self
+            .devices
+            .iter()
+            .map(|d| {
+                let mut raw = RawDevice::unread(&d.info);
+                raw.idle();
+                raw
+            })
+            .collect();
+        for (&i, raw) in awake.iter().zip(self.ask(&awake, Want::Full)?) {
+            out[i] = raw;
+        }
+        Ok(out)
+    }
+
+    /// Ask these devices. One that does not answer in time has no readings;
+    /// if none of them does, the driver is lost.
+    fn ask(&mut self, indices: &[usize], want: Want) -> Result<Vec<RawDevice>, DriverLost> {
+        // Alone it holds up nobody, and the parent decides how long to wait.
+        let wait = if indices.len() > 1 {
+            DEVICE_WAIT
+        } else {
+            OPEN_WAIT
+        };
         let mut health = Health::default();
-        let mut out = Vec::with_capacity(self.devices.len());
-        for (idx, state) in self.devices.iter_mut().enumerate() {
-            let mut raw = RawDevice::unread(&state.info);
-            if asleep.get(idx).copied().unwrap_or(false) {
-                raw.stats.util_pct = Some(0.0);
-                out.push(raw);
-                continue;
-            }
-            let Ok(dev) = self.nvml.device_by_index(state.index) else {
+        let mut out = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let Some(d) = self.devices.get_mut(i) else {
                 health.add(false);
-                out.push(raw);
+                out.push(RawDevice::default());
                 continue;
             };
-            let util = dev.utilization_rates();
-            let mem = dev.memory_info();
-            health.add(answers(&util) || answers(&mem));
-            raw.stats.util_pct = util.ok().map(|u| u.gpu as f32);
-            if let Ok(m) = mem {
-                raw.stats.vram_used_bytes = Some(m.used);
-                raw.stats.vram_total_bytes = Some(m.total);
-            }
-            if state.temp_ok {
-                match dev.temperature(TemperatureSensor::Gpu) {
-                    Ok(t) => raw.stats.temp_c = Some(t as f32),
-                    Err(e) => state.temp_ok = !is_permanent(&e),
-                }
-            }
-            if state.power_ok {
-                match dev.power_usage() {
-                    Ok(mw) => raw.stats.power_watts = Some(mw as f32 / 1000.0),
-                    Err(e) => state.power_ok = !is_permanent(&e),
-                }
-            }
-            (raw.procs, raw.compute) = read_device_procs(&dev, state);
+            let call = Call {
+                nvml: self.nvml.clone(),
+                index: d.index,
+                want,
+            };
+            let answer = d.reader.ask(call, wait).unwrap_or_default();
+            health.add(answer.alive);
+            let mut raw = answer.raw;
+            raw.stats.name = d.info.name.clone();
             out.push(raw);
         }
         health.check(out)
