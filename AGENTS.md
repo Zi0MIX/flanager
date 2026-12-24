@@ -151,8 +151,9 @@ only tested; a manual run of the workflow also builds the packages.
   answering keeps its last readings, with a note, for `device::HOLD`; after that
   it has none, and the note says so. All other readings go on.
   - Take readings from the operating system where it has them. On Windows that
-    is everything about GPUs except NVIDIA's power limit and the load of CUDA
-    programs, which Windows' counters can miss entirely.
+    is everything about GPUs except NVIDIA's power limit, the load of CUDA
+    programs, which Windows' counters can miss entirely, and compute cards in
+    TCC mode, which Windows does not list as graphics adapters.
   - Reads that end up in a driver go through a `DeviceThread` (`device.rs`), so
     that a call which never returns does not hold up the sampler. Each graphics
     card has its own for its readings; on Linux all temperature sensors share

@@ -269,7 +269,7 @@ impl OsProvider {
             .iter()
             .map(|c| {
                 // There is nothing to compare frozen readings with.
-                let live = c.frozen.is_none();
+                let live = c.frozen.is_none() && !c.users_unknown;
                 GpuStats {
                     name: c.name.clone(),
                     util_pct: c.util_pct,

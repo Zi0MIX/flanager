@@ -545,6 +545,13 @@ impl NvmlMonitor {
         last.into_iter().flat_map(RawDevice::process_vram)
     }
 
+    /// Whether [`Self::load`] and [`Self::process_vram`] leave nothing out.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn processes_known(&self, device: usize) -> bool {
+        let last = self.last.get(device);
+        last.is_some_and(RawDevice::processes_known)
+    }
+
     /// The last known readings of a device.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn stats(&self, device: usize) -> Option<&flanager_proto::GpuStats> {

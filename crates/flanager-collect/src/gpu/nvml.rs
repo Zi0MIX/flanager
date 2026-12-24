@@ -185,6 +185,12 @@ impl RawDevice {
             .map(|(pid, (_, shown))| (*pid, *shown))
     }
 
+    /// Whether the load and memory of every process on the device are known.
+    pub(super) fn processes_known(&self) -> bool {
+        let vram = self.procs.vram.as_ref();
+        self.procs.util.is_some() && vram.is_some_and(|v| v.values().all(Option::is_some))
+    }
+
     /// `(pid, bytes)` of the processes with memory on the device.
     pub(super) fn process_vram(&self) -> impl Iterator<Item = (u32, u64)> {
         let known = self.procs.vram.iter().flatten();

@@ -14,7 +14,7 @@
 //! A driver update takes the adapter away and brings it back under another
 //! LUID. Its card keeps its last readings meanwhile, for up to [`HOLD`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
@@ -64,6 +64,9 @@ pub struct Card {
     pub sensors_silent: Option<Instant>,
     /// NVML could not be asked, so load from CUDA programs may be missing.
     pub cuda_unknown: bool,
+    /// Not every process using the card is known, so none of its use can be
+    /// called unattributed.
+    pub users_unknown: bool,
 }
 
 impl Card {
@@ -120,8 +123,8 @@ struct Cards {
     /// Watts at 100% power.
     limits: HashMap<PciAddress, f32>,
     has_battery: bool,
-    /// There has been an NVIDIA adapter.
-    nvidia_seen: bool,
+    /// The NVIDIA adapters that Windows has listed at some time.
+    listed: HashSet<PciAddress>,
     last: Vec<Card>,
 }
 
@@ -140,7 +143,7 @@ impl Cards {
             nvml,
             limits: HashMap::new(),
             has_battery: super::sys::has_battery(),
-            nvidia_seen: false,
+            listed: HashSet::new(),
             last: Vec::new(),
         }
     }
@@ -153,10 +156,11 @@ impl Cards {
             None => PdhGpuSample::default(),
         };
         self.allow_access(now, &mut pdh);
-        self.nvidia_seen |= self.slots.iter().any(|s| s.adapter.nvidia);
+        let nvidia = self.slots.iter().filter(|s| s.adapter.nvidia);
+        self.listed.extend(nvidia.clone().filter_map(|s| s.pci));
         // NVML may still know a card that Windows does not list. But when the
         // adapter has only gone, its driver is being replaced: stay away.
-        let awake = if self.nvidia_seen || self.has_battery {
+        let awake = if nvidia.count() > 0 || !self.listed.is_empty() || self.has_battery {
             awake(&self.slots)
         } else {
             Awake::All
@@ -206,6 +210,7 @@ impl Cards {
                     frozen: None,
                     sensors_silent: s.sensors_silent.filter(|_| s.access == Access::Open),
                     cuda_unknown: s.cuda_unknown && s.access != Access::Down,
+                    users_unknown: false,
                 }
             })
             .chain(unlisted)
@@ -333,11 +338,15 @@ impl Cards {
         self.slots.iter().position(|s| s.pci == Some(pci))
     }
 
-    /// Whether only NVML knows this device. On a laptop such a card is left
+    /// Whether only NVML knows this device, and not just because its adapter
+    /// is away while the driver restarts. On a laptop such a card is left
     /// alone, as nothing tells whether it sleeps.
     fn is_unlisted(&self, d: &DeviceInfo) -> bool {
         let mut nvidia = self.slots.iter().filter(|s| s.adapter.nvidia);
-        !self.has_battery && self.slot_of(d).is_none() && nvidia.all(|s| s.pci.is_some())
+        let pci = d.bus_id.as_deref().and_then(kmt::parse_bus_id);
+        !self.has_battery
+            && pci.is_some_and(|p| !self.listed.contains(&p))
+            && nvidia.all(|s| s.pci.is_some())
     }
 
     /// The cards that only NVML knows; their processes are added to `pdh`.
@@ -353,7 +362,10 @@ impl Cards {
             for (pid, bytes) in self.nvml.process_vram(i) {
                 pdh.proc_vram.entry(pid).or_default().push((luid, bytes));
             }
-            let late = |t: &Instant| now.saturating_duration_since(*t) >= NVML_LATE;
+            let late = |t: &Instant| {
+                let silent = now.saturating_duration_since(*t);
+                (NVML_LATE..HOLD).contains(&silent)
+            };
             out.push(Card {
                 name: stats.name.clone(),
                 luid,
@@ -364,6 +376,7 @@ impl Cards {
                 temp_c: stats.temp_c,
                 power_watts: stats.power_watts,
                 frozen: self.nvml.silent_since(i).filter(late),
+                users_unknown: !self.nvml.processes_known(i),
                 ..Default::default()
             });
         }

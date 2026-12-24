@@ -388,7 +388,10 @@ mod tests {
         let good = question(&fleet, &[7u8; NONCE], "box");
         for n in 0..good.len() {
             assert!(answer(&fleet, "box", &good[..n]).is_none(), "{n}");
-            assert!(!is_answer(&fleet, &[7u8; NONCE], "box", &good[..n]));
+        }
+        let a = answer(&fleet, "box", &good).unwrap();
+        for n in 0..a.len() {
+            assert!(!is_answer(&fleet, &[7u8; NONCE], "box", &a[..n]), "{n}");
         }
         let long = [good.as_slice(), &[0u8; MAX_KEYS * TAG]].concat();
         assert!(answer(&fleet, "box", &long).is_none());

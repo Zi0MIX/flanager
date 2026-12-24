@@ -230,7 +230,8 @@ Special cases:
 - **NVIDIA cards**: flanager loads NVIDIA's library only in a second process of
   its own (`gpu-worker`, on Linux `flanager-gpu`), which comes and goes. Where
   that fails on Windows, all other GPU readings remain and a note says that load
-  from CUDA programs may be missing.
+  from CUDA programs may be missing. Compute cards in TCC mode are not shown on
+  computers with a battery, which includes a UPS connected by USB.
 - **Graphics backend / laptops**: set `WGPU_BACKEND=dx12`, `vulkan`, or `gl` to
   override the default graphics API. Set `max_fps = 30` in `[ui]` on laptops.
 

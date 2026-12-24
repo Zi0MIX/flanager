@@ -12,6 +12,10 @@ impl OsProvider {
 
     pub fn refine_static(&mut self, _info: &mut HostStaticInfo) {}
 
+    pub fn refresh_gpus(&mut self) -> bool {
+        false
+    }
+
     pub fn native_network(&self) -> bool {
         false
     }

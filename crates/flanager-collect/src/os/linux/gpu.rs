@@ -184,10 +184,16 @@ struct Card {
 impl Card {
     /// Bring `last` up to date. Without an answer it stays for [`HOLD`].
     fn read(&mut self, sensors: bool, now: Instant) {
-        match self
+        let answer = self
             .reader
-            .ask(AskCard(self.files.clone(), sensors), CARD_WAIT)
-        {
+            .ask(AskCard(self.files.clone(), sensors), CARD_WAIT);
+        // While it resets a card, amdgpu fails reads instead of blocking them.
+        let last = &self.last;
+        let answer = answer.filter(|new| {
+            (new.util_pct.is_some() || last.util_pct.is_none())
+                && (new.vram_used.is_some() || last.vram_used.is_none())
+        });
+        match answer {
             Some(new) => {
                 self.last = if sensors {
                     new
@@ -945,6 +951,12 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         // No processes and full visibility: everything is unattributed.
         assert_eq!(s.unattributed_util_pct, Some(37.0));
         assert_eq!(s.unattributed_vram_bytes, Some(1 << 30));
+
+        // Being reset: the last readings stay for a while.
+        fs::remove_file(dev.join("gpu_busy_percent")).unwrap();
+        assert_eq!(g.read(Ask::Summary).cards[0].util_pct, Some(37.0));
+        g.cards[0].silent = Instant::now().checked_sub(HOLD);
+        assert_eq!(g.read(Ask::Summary).cards[0].util_pct, None);
 
         // Gone, for example an external card that was unplugged.
         fs::remove_dir_all(&drm).unwrap();
