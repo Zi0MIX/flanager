@@ -8,9 +8,10 @@
 //! driver, [`NvmlMonitor`] keeps the devices and their last readings for
 //! [`HOLD`] and starts a new worker, which loads the current driver.
 //!
-//! On Linux the worker is the source of all NVIDIA readings and stays. On
-//! Windows the system itself supplies them, except for what NVML alone knows
-//! about a card ([`DeviceInfo`]); there the worker ends once it has told.
+//! On Linux the worker is the source of all NVIDIA readings. On Windows the
+//! system itself supplies them, except for what NVML alone knows: the load of
+//! CUDA programs, which the system's counters can miss entirely, and a card's
+//! rated power.
 //!
 //! The worker is also replaced when the installed driver changes, and one is
 //! started when a driver appears later than the agent. Without a driver no
@@ -207,16 +208,14 @@ enum State {
     Waiting(Instant),
     Starting(Worker),
     Ready(Worker),
-    /// The worker has told what the devices are and is not needed any more.
-    Done,
 }
 
 /// The parent's side: the NVIDIA devices and their latest readings.
 pub struct NvmlMonitor {
     command: fn() -> Command,
     driver_id: fn() -> Option<String>,
-    /// End the worker once the devices are known.
-    identify_only: bool,
+    /// How long a sample waits for an answer.
+    answer_wait: Duration,
     state: State,
     devices: Vec<DeviceInfo>,
     /// Parallel to `devices`.
@@ -241,11 +240,12 @@ impl NvmlMonitor {
         m
     }
 
-    /// Only find out what the devices are, in the background.
+    /// The worker as a second source: it starts in the background, and no
+    /// sample waits long for it.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn identify() -> Self {
+    pub fn supplement() -> Self {
         let mut m = Self::new(own_command, installed_driver);
-        m.identify_only = true;
+        m.answer_wait = ANSWER_WAIT / 4;
         m
     }
 
@@ -253,7 +253,7 @@ impl NvmlMonitor {
         Self {
             command,
             driver_id,
-            identify_only: false,
+            answer_wait: ANSWER_WAIT,
             state: State::Off,
             devices: Vec::new(),
             last: Vec::new(),
@@ -323,7 +323,7 @@ impl NvmlMonitor {
             }
         }
         match &self.state {
-            State::Off | State::Waiting(_) | State::Done => {}
+            State::Off | State::Waiting(_) => {}
             State::Starting(w) => match w.replies.try_recv() {
                 Ok(Reply::Ready(devices)) => self.loaded(devices),
                 Ok(Reply::Unavailable(why)) => self.fail(&why),
@@ -357,8 +357,8 @@ impl NvmlMonitor {
         }
         self.lost = None;
         self.state = match std::mem::replace(&mut self.state, State::Off) {
-            State::Starting(w) if !self.identify_only => State::Ready(w),
-            _ => State::Done,
+            State::Starting(w) => State::Ready(w),
+            other => other,
         };
     }
 
@@ -393,6 +393,38 @@ impl NvmlMonitor {
         nvml::attribute(self.last.clone(), is_host_pid)
     }
 
+    /// Read the devices not marked in `asleep`, with their processes if
+    /// `full`, for [`Self::load`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn refresh(&mut self, full: bool, asleep: &[bool]) {
+        let awake: Vec<usize> = (0..self.devices.len()).filter(|&i| !asleep[i]).collect();
+        if awake.is_empty() {
+            return;
+        }
+        if full {
+            let asleep = asleep.to_vec();
+            self.ask(&Request::Sample { asleep }, &[]);
+        } else {
+            self.ask(&Request::Quick(awake.clone()), &awake);
+        }
+    }
+
+    /// The last known load of a device and of its processes.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn load(&self, device: usize) -> (Option<f32>, impl Iterator<Item = (u32, f32)>) {
+        let last = self.last.get(device);
+        (
+            last.and_then(|d| d.stats.util_pct),
+            last.into_iter().flat_map(RawDevice::process_load),
+        )
+    }
+
+    /// Since when the worker has not answered.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn silent_since(&self) -> Option<Instant> {
+        self.lost.or(self.asked.as_ref().map(|(at, _)| *at))
+    }
+
     /// Bring `last` up to date if the worker answers in time. If not, the
     /// answer is taken in by a later [`Self::tick`].
     fn ask(&mut self, request: &Request, quick: &[usize]) {
@@ -406,7 +438,7 @@ impl NvmlMonitor {
             return self.fail("it stopped");
         }
         self.asked = Some((Instant::now(), quick.to_vec()));
-        match w.replies.recv_timeout(ANSWER_WAIT) {
+        match w.replies.recv_timeout(self.answer_wait) {
             Ok(reply) => self.absorb(reply),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => self.fail("it stopped"),
@@ -453,8 +485,7 @@ impl NvmlMonitor {
 
     fn replace(&mut self, state: State, now: Instant) {
         self.asked = None;
-        // What a card is does not go stale; what it was doing does.
-        if !self.identify_only && !self.devices.is_empty() {
+        if !self.devices.is_empty() {
             self.lost.get_or_insert(now);
         }
         // Ends the old worker before the next one starts.
@@ -630,23 +661,21 @@ mod tests {
     }
 
     #[test]
-    fn identifying_the_cards_leaves_no_worker_behind() {
-        let mut m = NvmlMonitor::new(|| fake("ok"), || Some("driver".into()));
-        m.identify_only = true;
-        m.wait_ready(START_TIMEOUT);
-        assert!(matches!(m.state, State::Done));
-        assert_eq!(m.devices().len(), 1);
-        let generation = m.generation();
-        // Another look after the adapters changed; the answer is kept
-        // however long that takes.
-        let now = Instant::now();
-        m.tick(now, true);
-        assert!(matches!(m.state, State::Starting(_)));
-        m.tick(now + HOLD * 2, false);
-        assert_eq!(m.devices().len(), 1);
-        settle(&mut m, now + HOLD * 2);
-        assert!(matches!(m.state, State::Done));
-        assert_eq!(m.generation(), generation);
+    fn refresh_leaves_sleeping_devices_alone() {
+        let mut m = monitor(|| fake("ok"));
+        m.refresh(true, &[true]);
+        assert_eq!(m.load(0).0, None);
+        m.refresh(false, &[false]);
+        assert_eq!(m.load(0).0, Some(42.0));
+        m.refresh(true, &[false]);
+        assert_eq!(m.load(0).0, Some(50.0));
+        assert_eq!(m.silent_since(), None);
+        // Another look after the adapters changed.
+        m.tick(Instant::now(), true);
+        assert!(m.silent_since().is_some());
+        assert_eq!(m.load(0).0, Some(50.0));
+        settle(&mut m, Instant::now());
+        assert_eq!(m.silent_since(), None);
     }
 
     #[test]

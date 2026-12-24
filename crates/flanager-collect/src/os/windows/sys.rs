@@ -216,6 +216,17 @@ fn lookup_psid(psid: PSID) -> Option<String> {
     }
 }
 
+/// Whether this is a laptop, as far as its power supply tells. `true` if
+/// unknown.
+pub fn has_battery() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    /// "No system battery" in `BatteryFlag`.
+    const NONE: u8 = 128;
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: out pointer to a local struct.
+    unsafe { GetSystemPowerStatus(&mut status) }.is_err() || status.BatteryFlag != NONE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

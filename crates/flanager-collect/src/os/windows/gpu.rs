@@ -276,6 +276,30 @@ pub struct PdhGpuSample {
     pub has_proc_vram: bool,
 }
 
+impl PdhGpuSample {
+    /// Add what NVML knows about the load of an adapter. Windows does not
+    /// count CUDA work that bypasses its scheduler, and NVML's figure leaves
+    /// out the video engines, so the higher one is right for each.
+    pub fn add_nvml(
+        &mut self,
+        luid: u64,
+        device: Option<f32>,
+        procs: impl Iterator<Item = (u32, f32)>,
+    ) {
+        if let Some(new) = device {
+            let util = self.device_util.entry(luid).or_default();
+            *util = util.max(new);
+        }
+        for (pid, new) in procs {
+            let list = self.proc_util.entry(pid).or_default();
+            match list.iter_mut().find(|(l, _)| *l == luid) {
+                Some((_, util)) => *util = util.max(new),
+                None => list.push((luid, new)),
+            }
+        }
+    }
+}
+
 /// Fold `(pid, luid, engine type, utilization)` engine readings into
 /// per-process and per-device utilization (Task Manager style).
 pub fn aggregate_engines<'a>(
@@ -435,6 +459,22 @@ impl PdhGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvml_adds_the_load_windows_does_not_see() {
+        let mut s = PdhGpuSample {
+            device_util: HashMap::from([(1, 0.0), (2, 84.0)]),
+            proc_util: HashMap::from([(10, vec![(2, 70.0)])]),
+            ..Default::default()
+        };
+        // A CUDA program Windows shows nothing of.
+        s.add_nvml(1, Some(97.0), [(11, 96.0), (10, 3.0)].into_iter());
+        // Windows also counts the video engines.
+        s.add_nvml(2, Some(60.0), [(10, 50.0)].into_iter());
+        assert_eq!(s.device_util, HashMap::from([(1, 97.0), (2, 84.0)]));
+        assert_eq!(s.proc_util[&11], [(1, 96.0)]);
+        assert_eq!(s.proc_util[&10], [(2, 70.0), (1, 3.0)]);
+    }
 
     #[test]
     fn parses_engine_instances() {

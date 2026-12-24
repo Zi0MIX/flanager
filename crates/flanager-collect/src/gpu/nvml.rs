@@ -82,6 +82,15 @@ impl RawDevice {
             procs: DeviceProcs::default(),
         }
     }
+
+    /// `(pid, utilization)` of the processes seen using the device.
+    pub(super) fn process_load(&self) -> impl Iterator<Item = (u32, f32)> {
+        self.procs
+            .util
+            .iter()
+            .flatten()
+            .map(|(pid, (_, shown))| (*pid, *shown))
+    }
 }
 
 /// Every device that was asked failed in a way that is not "unsupported":

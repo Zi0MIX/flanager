@@ -78,6 +78,9 @@ fn main() {
     println!("{:#?}", c.static_info());
     println!("first summary: {:?}", c.sample_summary());
     std::thread::sleep(Duration::from_millis(1000));
+    // By the second one NVML's worker has started.
+    c.sample_detail();
+    std::thread::sleep(Duration::from_millis(1000));
     let t = Instant::now();
     let mut d = c.sample_detail();
     let took = t.elapsed();

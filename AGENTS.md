@@ -148,7 +148,8 @@ only tested; a manual run of the workflow also builds the packages.
   answering keeps its last readings, with a note, for `device::HOLD`; all other
   readings go on.
   - Take readings from the operating system where it has them. On Windows that
-    is everything about GPUs except NVIDIA's power limit.
+    is everything about GPUs except NVIDIA's power limit and the load of CUDA
+    programs, which Windows' counters can miss entirely.
   - Reads that end up in a driver go through a `DeviceThread` (`device.rs`), so
     that a call which never returns does not hold up the sampler.
   - Vendor libraries can crash the process they are loaded in, for example when
