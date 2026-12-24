@@ -143,7 +143,10 @@ only tested; a manual run of the workflow also builds the packages.
 
 - Redraw only on incoming data or user input; preserve adaptive repaint
   throttling under local CPU load (`crates/flanager-ui/src/repaint.rs`).
-- Do not wake powered-down laptop discrete GPUs during collection or UI startup.
+- Do not wake powered-down laptop discrete GPUs during collection or UI startup,
+  and do not keep idle ones awake. Nor may their load be misreported: ask the
+  driver while a card is in use, and say so in a note when it is left alone
+  (Windows: `os/windows/sleep.rs`, Linux: `os/linux/power.rs`).
 - **A hardware driver must never interrupt flanager.** A device that stops
   answering keeps its last readings, with a note, for `device::HOLD`; all other
   readings go on.

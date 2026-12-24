@@ -35,6 +35,7 @@ const ADAPTER_CHECK: Duration = Duration::from_secs(5);
 pub struct Adapter {
     pub luid: u64,
     pub name: String,
+    pub nvidia: bool,
     pub dedicated_bytes: u64,
     /// System memory the adapter may borrow (DXGI `SharedSystemMemory`).
     pub shared_bytes: u64,
@@ -74,6 +75,8 @@ impl Adapter {
     }
 }
 
+const VENDOR_NVIDIA: u32 = 0x10de;
+
 /// Hardware adapters (software rasterizers such as Microsoft Basic Render
 /// Driver are skipped), deduplicated by LUID.
 pub fn enum_adapters() -> Vec<Adapter> {
@@ -107,6 +110,7 @@ pub fn enum_adapters() -> Vec<Adapter> {
                 name: String::from_utf16_lossy(&d.Description[..len])
                     .trim()
                     .to_string(),
+                nvidia: d.VendorId == VENDOR_NVIDIA,
                 dedicated_bytes: d.DedicatedVideoMemory as u64,
                 shared_bytes: d.SharedSystemMemory as u64,
                 integrated: integrated.get(&luid).copied(),
@@ -547,6 +551,7 @@ mod tests {
         let discrete = Adapter {
             luid: 7,
             name: "dGPU".into(),
+            nvidia: true,
             dedicated_bytes: 12 * G,
             shared_bytes: 16 * G,
             integrated: Some(false),

@@ -225,6 +225,8 @@ pub struct NvmlMonitor {
     /// The request that is still unanswered: when it was sent, and the
     /// devices of a `Quick` one.
     asked: Option<(Instant, Vec<usize>)>,
+    /// How many requests have been answered.
+    answers: u64,
     generation: u64,
     driver: Option<String>,
     next_check: Option<Instant>,
@@ -259,6 +261,7 @@ impl NvmlMonitor {
             last: Vec::new(),
             lost: None,
             asked: None,
+            answers: 0,
             generation: 0,
             driver: None,
             next_check: None,
@@ -268,10 +271,10 @@ impl NvmlMonitor {
 
     fn wait_ready(&mut self, limit: Duration) {
         let deadline = Instant::now() + limit;
-        self.tick(Instant::now(), false);
+        self.tick(Instant::now(), false, true);
         while matches!(self.state, State::Starting(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
-            self.tick(Instant::now(), false);
+            self.tick(Instant::now(), false, true);
         }
     }
 
@@ -293,8 +296,9 @@ impl NvmlMonitor {
 
     /// Call once per sample. Notices a stopped worker and a changed driver
     /// and starts the next worker when it is due; never waits for NVML.
-    /// `restart` asks for a fresh worker (the adapters have changed).
-    pub fn tick(&mut self, now: Instant, restart: bool) {
+    /// `restart` asks for a fresh worker (the adapters have changed). Unless
+    /// `wanted`, no worker runs, so that nothing holds on to the devices.
+    pub fn tick(&mut self, now: Instant, restart: bool, wanted: bool) {
         if self.lost.is_some_and(|t| now >= t + HOLD) {
             self.lost = None;
             self.devices.clear();
@@ -316,7 +320,12 @@ impl NvmlMonitor {
                 self.retry = RETRY_MIN;
             }
         }
-        if matches!(self.state, State::Waiting(at) if now >= at) {
+        if !wanted && matches!(self.state, State::Ready(_)) && self.asked.is_none() {
+            // What it last said will be out of date when it is needed again.
+            self.last = self.devices.iter().map(RawDevice::unread).collect();
+            self.state = State::Waiting(now);
+        }
+        if wanted && matches!(self.state, State::Waiting(at) if now >= at) {
             match Worker::spawn((self.command)()) {
                 Ok(w) => self.state = State::Starting(w),
                 Err(e) => return self.fail(&format!("cannot start: {e}")),
@@ -375,6 +384,7 @@ impl NvmlMonitor {
                 Quick {
                     util_pct: s.and_then(|s| s.util_pct),
                     memory: s.and_then(|s| s.vram_used_bytes.zip(s.vram_total_bytes)),
+                    compute: self.computing(i),
                 }
             })
             .collect()
@@ -419,6 +429,24 @@ impl NvmlMonitor {
         )
     }
 
+    /// Whether a program had the device open for compute alone.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn computing(&self, device: usize) -> bool {
+        self.last.get(device).is_some_and(|d| d.compute)
+    }
+
+    /// Goes up with every answer from the worker.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn answers(&self) -> u64 {
+        self.answers
+    }
+
+    /// Whether there is a driver to load NVML from.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn available(&self) -> bool {
+        !matches!(self.state, State::Off)
+    }
+
     /// Since when the worker has not answered.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn silent_since(&self) -> Option<Instant> {
@@ -446,10 +474,12 @@ impl NvmlMonitor {
     }
 
     fn absorb(&mut self, reply: Reply) {
+        self.answers += 1;
         match (reply, self.asked.take()) {
             (Reply::Quick(v), Some((_, asked))) if v.len() == asked.len() => {
                 for (i, q) in asked.into_iter().zip(v) {
                     if let Some(d) = self.last.get_mut(i) {
+                        d.compute = q.compute;
                         d.stats.util_pct = q.util_pct;
                         d.stats.vram_used_bytes = q.memory.map(|m| m.0);
                         d.stats.vram_total_bytes = q.memory.map(|m| m.1);
@@ -552,6 +582,7 @@ mod tests {
         let one = Quick {
             util_pct: Some(42.0),
             memory: Some((1, 2)),
+            compute: true,
         };
         Reply::Quick(vec![one; n])
     }
@@ -578,11 +609,11 @@ mod tests {
 
     /// Tick with a clock moved to `now` until the worker has answered.
     fn settle(m: &mut NvmlMonitor, now: Instant) {
-        m.tick(now, false);
+        m.tick(now, false, true);
         let deadline = Instant::now() + START_TIMEOUT;
         while matches!(m.state, State::Starting(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            m.tick(now, false);
+            m.tick(now, false, true);
         }
     }
 
@@ -604,7 +635,7 @@ mod tests {
         assert_eq!(m.quick(&[0])[0].memory, Some((1, 2)));
 
         let at = retry_at(&m);
-        m.tick(at - Duration::from_millis(1), false);
+        m.tick(at - Duration::from_millis(1), false, true);
         assert!(matches!(m.state, State::Waiting(_)), "restarted too early");
         assert_eq!(util(&mut m), Some(42.0));
         settle(&mut m, at);
@@ -620,11 +651,11 @@ mod tests {
         let generation = m.generation();
         m.driver_id = || None;
         let now = Instant::now() + DRIVER_CHECK;
-        m.tick(now, false);
+        m.tick(now, false, true);
         assert!(matches!(m.state, State::Off));
-        m.tick(now + HOLD - Duration::from_millis(1), false);
+        m.tick(now + HOLD - Duration::from_millis(1), false, true);
         assert_eq!(util(&mut m), Some(50.0));
-        m.tick(now + HOLD, false);
+        m.tick(now + HOLD, false, true);
         assert!(m.devices().is_empty() && !m.frozen());
         assert_ne!(m.generation(), generation);
         assert_eq!(util(&mut m), None);
@@ -642,7 +673,7 @@ mod tests {
         assert!(t.elapsed() < ANSWER_WAIT * 2, "{:?}", t.elapsed());
         while m.frozen() && t.elapsed() < START_TIMEOUT {
             std::thread::sleep(Duration::from_millis(20));
-            m.tick(Instant::now(), false);
+            m.tick(Instant::now(), false, true);
         }
         assert!(matches!(m.state, State::Ready(_)));
         assert_eq!(m.last[0].stats.util_pct, Some(7.0));
@@ -655,7 +686,7 @@ mod tests {
         assert_eq!(util(&mut m), Some(42.0));
         let past = Instant::now().checked_sub(REPLY_TIMEOUT + ANSWER_WAIT);
         m.asked = Some((past.expect("the machine just booted"), Vec::new()));
-        m.tick(Instant::now(), false);
+        m.tick(Instant::now(), false, true);
         retry_at(&m);
         assert_eq!(util(&mut m), Some(42.0));
     }
@@ -666,16 +697,40 @@ mod tests {
         m.refresh(true, &[true]);
         assert_eq!(m.load(0).0, None);
         m.refresh(false, &[false]);
-        assert_eq!(m.load(0).0, Some(42.0));
+        assert_eq!((m.load(0).0, m.computing(0)), (Some(42.0), true));
         m.refresh(true, &[false]);
-        assert_eq!(m.load(0).0, Some(50.0));
+        assert_eq!((m.load(0).0, m.computing(0)), (Some(50.0), false));
         assert_eq!(m.silent_since(), None);
         // Another look after the adapters changed.
-        m.tick(Instant::now(), true);
+        m.tick(Instant::now(), true, true);
         assert!(m.silent_since().is_some());
         assert_eq!(m.load(0).0, Some(50.0));
         settle(&mut m, Instant::now());
         assert_eq!(m.silent_since(), None);
+    }
+
+    #[test]
+    fn no_worker_runs_unless_wanted() {
+        let mut m = NvmlMonitor::new(|| fake("ok"), || Some("driver".into()));
+        let now = Instant::now();
+        m.tick(now, false, false);
+        assert!(m.available() && matches!(m.state, State::Waiting(_)));
+        settle(&mut m, now);
+        m.refresh(true, &[false]);
+        assert_eq!((m.load(0).0, m.answers()), (Some(50.0), 1));
+        let generation = m.generation();
+
+        m.tick(now, false, false);
+        assert!(matches!(m.state, State::Waiting(_)));
+        assert_eq!(m.silent_since(), None, "ended on purpose");
+        m.refresh(true, &[false]);
+        assert_eq!((m.load(0).0, m.answers()), (None, 1));
+
+        settle(&mut m, now);
+        assert_eq!(m.load(0).0, None, "nothing old passes for new");
+        m.refresh(false, &[false]);
+        assert_eq!(m.load(0).0, Some(42.0));
+        assert_eq!(m.generation(), generation);
     }
 
     #[test]
@@ -688,7 +743,7 @@ mod tests {
         let deadline = Instant::now() + START_TIMEOUT;
         while !m.frozen() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            m.tick(Instant::now(), false);
+            m.tick(Instant::now(), false, true);
         }
         retry_at(&m);
     }
@@ -723,7 +778,7 @@ mod tests {
 
         // Installed while the agent runs.
         VERSION.store(1, Ordering::SeqCst);
-        m.tick(now, false);
+        m.tick(now, false, true);
         assert!(matches!(m.state, State::Off), "checked too often");
         now += DRIVER_CHECK;
         settle(&mut m, now);
@@ -733,12 +788,12 @@ mod tests {
         // Replaced, then changed adapters, then removed.
         VERSION.store(2, Ordering::SeqCst);
         now += DRIVER_CHECK;
-        m.tick(now, false);
+        m.tick(now, false, true);
         assert!(matches!(m.state, State::Starting(_)), "a fresh worker");
         assert!(m.frozen());
         settle(&mut m, now);
         assert!(matches!(m.state, State::Ready(_)) && !m.frozen());
-        m.tick(now, true);
+        m.tick(now, true, true);
         assert!(matches!(m.state, State::Starting(_)), "a fresh worker");
         settle(&mut m, now);
         assert!(matches!(m.state, State::Ready(_)));
@@ -746,7 +801,7 @@ mod tests {
         now += DRIVER_CHECK;
         settle(&mut m, now);
         assert!(matches!(m.state, State::Off));
-        m.tick(now + HOLD, false);
+        m.tick(now + HOLD, false, true);
         assert!(m.devices().is_empty());
     }
 }

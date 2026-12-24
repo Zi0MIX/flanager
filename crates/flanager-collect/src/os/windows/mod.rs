@@ -25,6 +25,7 @@ mod pdh;
 pub(crate) mod procs;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod ryzen;
+mod sleep;
 mod sys;
 
 use std::collections::HashSet;
@@ -39,6 +40,7 @@ use crate::gpu::{host_gpu_memory, unattributed_util, unattributed_vram};
 use cards::{Reading, Tier};
 use disk::DiskPdh;
 use net::NetState;
+use sleep::Access;
 use sys::SidNames;
 
 pub(crate) use procs::terminate as terminate_process;
@@ -299,6 +301,18 @@ impl OsProvider {
                 .filter(|c| c.frozen.is_some())
                 .map(|c| crate::gpu::frozen_note(&c.name)),
         );
+        d.notes.extend(cards.iter().filter_map(|c| match c.access {
+            Access::Open => None,
+            Access::Down => Some(crate::gpu::asleep_note(&c.name)),
+            Access::Resting => Some(format!(
+                "{} is idle; it is checked once a minute, so that it can power down. Temperature and power may be that old.",
+                c.name
+            )),
+            Access::Unsure => Some(format!(
+                "{}: Windows does not tell whether it is powered down, so it is left alone; load from CUDA programs may be missing.",
+                c.name
+            )),
+        }));
         d.notes.extend(gpu_notes(&gpus, &d.processes));
         d.gpus = gpus;
     }

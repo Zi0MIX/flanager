@@ -5,6 +5,9 @@
 //! adds the load it sees; it also tells how many watts an NVIDIA card's 100%
 //! power stands for. Without the worker, Windows' figures remain.
 //!
+//! Drivers are only asked about a card when [`Rest`] allows it, so that a
+//! laptop's discrete GPU can power down.
+//!
 //! A driver update takes the adapter away and brings it back under another
 //! LUID. Its card keeps its last readings meanwhile, for up to [`HOLD`].
 
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
 use super::kmt::{self, PciAddress};
+use super::sleep::{Access, Device, Rest};
 use crate::device::{HOLD, Reader};
 use crate::gpu::worker::NvmlMonitor;
 
@@ -40,6 +44,7 @@ pub struct Card {
     pub vram_total: Option<u64>,
     pub temp_c: Option<f32>,
     pub power_watts: Option<f32>,
+    pub access: Access,
     /// Since when the readings are the last ones before the card went silent.
     pub frozen: Option<Instant>,
 }
@@ -78,12 +83,21 @@ pub fn open() -> Reader<Tier, Reading> {
     Box::new(move |tier| cards.read(tier))
 }
 
+struct Slot {
+    adapter: Adapter,
+    pci: Option<PciAddress>,
+    device: Option<Device>,
+    rest: Rest,
+    access: Access,
+}
+
 struct Cards {
     watch: AdapterWatch,
-    adapters: Vec<(Adapter, Option<PciAddress>)>,
+    slots: Vec<Slot>,
     pdh: Option<PdhGpu>,
     nvml: NvmlMonitor,
     nvml_generation: u64,
+    nvml_answers: u64,
     /// Watts at 100% power.
     limits: HashMap<PciAddress, f32>,
     has_battery: bool,
@@ -95,13 +109,14 @@ impl Cards {
         // Watch first: a change during the enumeration is then noticed.
         let mut watch = AdapterWatch::default();
         watch.changed(Instant::now());
-        let adapters = enumerate();
+        let slots = enumerate();
         let nvml = NvmlMonitor::supplement();
         Self {
             watch,
-            pdh: open_pdh(&adapters),
-            adapters,
+            pdh: open_pdh(&slots),
+            slots,
             nvml_generation: nvml.generation(),
+            nvml_answers: nvml.answers(),
             nvml,
             limits: HashMap::new(),
             has_battery: super::sys::has_battery(),
@@ -112,7 +127,13 @@ impl Cards {
     fn read(&mut self, tier: Tier) -> Reading {
         let now = Instant::now();
         let changed = self.follow_adapters(now);
-        self.nvml.tick(now, changed);
+        let mut pdh = match &mut self.pdh {
+            Some(p) => p.sample().clone(),
+            None => PdhGpuSample::default(),
+        };
+        self.allow_access(now, &mut pdh);
+        let wanted = |s: &Slot| s.adapter.nvidia && s.access == Access::Open;
+        self.nvml.tick(now, changed, self.slots.iter().any(wanted));
         if self.nvml.generation() != self.nvml_generation {
             self.nvml_generation = self.nvml.generation();
             self.limits
@@ -124,31 +145,35 @@ impl Cards {
                 }));
         }
 
-        let mut pdh = match &mut self.pdh {
-            Some(p) => p.sample().clone(),
-            None => PdhGpuSample::default(),
-        };
-        let held = self.add_nvml(tier, &mut pdh);
+        let held = self.add_nvml(now, tier, &mut pdh);
+        let nvml = self.nvml.available();
         let fresh = self
-            .adapters
-            .iter()
-            .map(|(a, pci)| {
+            .slots
+            .iter_mut()
+            .map(|s| {
+                let a = &s.adapter;
                 let (vram_used, vram_total) = a.vram(Some(&pdh));
-                let (temp_c, power_pct) = match tier {
-                    Tier::Summary => (None, None),
-                    Tier::Detail => kmt::temperature_and_power(a.luid),
+                let (temp_c, power_pct) = if tier == Tier::Detail && s.access == Access::Open {
+                    if !(nvml && a.nvidia) {
+                        // Nothing else is ever asked about this card.
+                        s.rest.answered(now, vram_in_use(&pdh, a), false, false);
+                    }
+                    kmt::temperature_and_power(a.luid)
+                } else {
+                    (None, None)
                 };
-                let limit = pci.and_then(|p| self.limits.get(&p));
+                let limit = s.pci.and_then(|p| self.limits.get(&p));
                 Card {
                     name: a.name.clone(),
                     luid: a.luid,
-                    pci: *pci,
+                    pci: s.pci,
                     integrated: a.is_integrated(),
                     util_pct: pdh.device_util.get(&a.luid).copied(),
                     vram_used,
                     vram_total,
                     temp_c,
                     power_watts: limit.zip(power_pct).map(|(l, p)| l * p / 100.0),
+                    access: s.access,
                     frozen: None,
                 }
             })
@@ -167,30 +192,62 @@ impl Cards {
         }
     }
 
+    /// Decide which cards may be asked anything this time.
+    fn allow_access(&mut self, now: Instant, pdh: &mut PdhGpuSample) {
+        let laptop = self.has_battery && self.slots.iter().any(|s| s.adapter.is_integrated());
+        for s in self.slots.iter_mut().filter(|s| !s.adapter.is_integrated()) {
+            let known = pdh.device_util.get(&s.adapter.luid).copied();
+            let down = s
+                .device
+                .and_then(Device::powered_down)
+                // A restarting driver also turns its card off, but there the
+                // counters are gone and the last readings are to be kept.
+                .filter(|down| !down || laptop || known.is_some());
+            s.access = s.rest.access(
+                now,
+                laptop,
+                down,
+                known.is_some_and(|u| u > 0.0),
+                vram_in_use(pdh, &s.adapter),
+            );
+            if s.access == Access::Down {
+                pdh.device_util.entry(s.adapter.luid).or_insert(0.0);
+            }
+        }
+    }
+
     /// Complete the load in `pdh` with NVML's. Returns the adapters that show
     /// NVML's last reading because it is not answering.
-    fn add_nvml(&mut self, tier: Tier, pdh: &mut PdhGpuSample) -> Vec<u64> {
-        // NVML would wake a laptop's discrete GPU that is powered down. That
-        // is only done where another GPU can run the display meanwhile.
-        let may_sleep = self.has_battery && self.adapters.iter().any(|(a, _)| a.is_integrated());
-        let cards: Vec<Option<(u64, bool)>> = self
+    fn add_nvml(&mut self, now: Instant, tier: Tier, pdh: &mut PdhGpuSample) -> Vec<u64> {
+        // The slot of each device that may be asked.
+        let slots: Vec<Option<usize>> = self
             .nvml
             .devices()
             .iter()
             .map(|d| {
                 let pci = kmt::parse_bus_id(d.bus_id.as_deref()?)?;
-                let (a, _) = self.adapters.iter().find(|(_, p)| *p == Some(pci))?;
-                let busy = pdh.device_util.get(&a.luid).is_some_and(|u| *u > 0.0);
-                Some((a.luid, may_sleep && !busy))
+                self.slots
+                    .iter()
+                    .position(|s| s.pci == Some(pci) && s.access == Access::Open)
             })
             .collect();
-        let asleep: Vec<bool> = cards.iter().map(|c| c.is_none_or(|(_, a)| a)).collect();
+        let asleep: Vec<bool> = slots.iter().map(Option::is_none).collect();
         self.nvml.refresh(tier == Tier::Detail, &asleep);
+        let answered = self.nvml.answers() != self.nvml_answers;
+        self.nvml_answers = self.nvml.answers();
         let silent = self.nvml.silent_since().is_some();
         let mut held = Vec::new();
-        for (i, card) in cards.into_iter().enumerate() {
-            let Some((luid, false)) = card else { continue };
+        for (i, slot) in slots.into_iter().enumerate() {
+            let Some(slot) = slot.map(|s| &mut self.slots[s]) else {
+                continue;
+            };
+            let luid = slot.adapter.luid;
             let (util, procs) = self.nvml.load(i);
+            if let Some(u) = util.filter(|_| answered) {
+                let vram = vram_in_use(pdh, &slot.adapter);
+                slot.rest
+                    .answered(now, vram, u > 0.0, self.nvml.computing(i));
+            }
             let known = pdh.device_util.get(&luid).copied();
             if silent {
                 // Not for a card that Windows has lost as well.
@@ -211,47 +268,60 @@ impl Cards {
         if !self.watch.changed(now) && !silent {
             return false;
         }
-        let adapters = enumerate();
-        let ids = |list: &[(Adapter, Option<PciAddress>)]| -> Vec<_> {
-            list.iter().map(|(a, pci)| (a.luid, *pci)).collect()
+        let slots = enumerate();
+        let ids = |list: &[Slot]| -> Vec<_> {
+            list.iter()
+                .map(|s| (s.adapter.luid, s.pci, s.device))
+                .collect()
         };
-        if ids(&adapters) == ids(&self.adapters) {
+        if ids(&slots) == ids(&self.slots) {
             return false;
         }
-        tracing::info!(adapters = adapters.len(), "graphics adapters changed");
+        tracing::info!(adapters = slots.len(), "graphics adapters changed");
         // The counters pick up new adapters by themselves; only the choice
         // of adapters whose shared memory counts is fixed.
-        if self.pdh.is_none() || integrated(&adapters) != integrated(&self.adapters) {
-            self.pdh = open_pdh(&adapters);
+        if self.pdh.is_none() || integrated(&slots) != integrated(&self.slots) {
+            self.pdh = open_pdh(&slots);
         }
-        self.adapters = adapters;
+        self.slots = slots;
         true
     }
 }
 
-fn enumerate() -> Vec<(Adapter, Option<PciAddress>)> {
+/// Memory of its own that a card has in use, according to Windows.
+fn vram_in_use(pdh: &PdhGpuSample, a: &Adapter) -> u64 {
+    pdh.adapter_vram.get(&a.luid).copied().unwrap_or(0)
+}
+
+fn enumerate() -> Vec<Slot> {
     gpu::enum_adapters()
         .into_iter()
-        .map(|a| {
-            let pci = kmt::pci_address(a.luid);
-            (a, pci)
+        .map(|adapter| {
+            let pci = kmt::pci_address(adapter.luid);
+            Slot {
+                adapter,
+                pci,
+                device: pci.and_then(Device::display_adapter),
+                rest: Rest::default(),
+                access: Access::Open,
+            }
         })
         .collect()
 }
 
-fn integrated(adapters: &[(Adapter, Option<PciAddress>)]) -> Vec<u64> {
-    adapters
+fn integrated(slots: &[Slot]) -> Vec<u64> {
+    slots
         .iter()
-        .filter(|(a, _)| a.is_integrated())
-        .map(|(a, _)| a.luid)
+        .filter(|s| s.adapter.is_integrated())
+        .map(|s| s.adapter.luid)
         .collect()
 }
 
-fn open_pdh(adapters: &[(Adapter, Option<PciAddress>)]) -> Option<PdhGpu> {
-    if adapters.is_empty() {
+fn open_pdh(slots: &[Slot]) -> Option<PdhGpu> {
+    if slots.is_empty() {
         return None;
     }
-    PdhGpu::new(integrated(adapters))
+    PdhGpu::new(integrated(slots))
 }
 
 /// `fresh`, except that a card which has just gone silent or missing keeps
@@ -264,7 +334,8 @@ fn hold(last: Vec<Card>, fresh: Vec<Card>, tier: Tier, now: Instant) -> Vec<Card
         if let Some(i) = new {
             matched[i] = true;
             if !out[i].silent() {
-                if tier == Tier::Summary {
+                let skipped = tier == Tier::Summary || out[i].access != Access::Open;
+                if skipped && out[i].access != Access::Down {
                     // Not asked this time, but there should it go silent.
                     out[i].temp_c = old.temp_c;
                     out[i].power_watts = old.power_watts;
@@ -382,6 +453,28 @@ mod tests {
         assert_eq!(cards[0].pci, Some((1, 0, 0)));
         assert!(cards[0].frozen.is_some() && cards[1].frozen.is_none());
         assert_eq!(cards[1].util_pct, Some(3.0));
+    }
+
+    #[test]
+    fn a_resting_card_keeps_its_sensors_and_a_sleeping_one_has_none() {
+        let t = Instant::now();
+        let left_alone = |access| Card {
+            util_pct: Some(0.0),
+            access,
+            ..card("A", 1, 10)
+        };
+        let last = vec![live("A", 1, 10, 0.0)];
+        let resting = hold(
+            last.clone(),
+            vec![left_alone(Access::Resting)],
+            Tier::Detail,
+            t,
+        );
+        assert_eq!(resting[0].temp_c, Some(50.0));
+        for tier in [Tier::Summary, Tier::Detail] {
+            let down = hold(last.clone(), vec![left_alone(Access::Down)], tier, t);
+            assert_eq!(down, [left_alone(Access::Down)]);
+        }
     }
 
     #[test]

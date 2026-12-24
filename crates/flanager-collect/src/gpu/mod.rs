@@ -19,6 +19,13 @@ pub(crate) fn frozen_note(name: &str) -> String {
     )
 }
 
+/// Why a card that is powered down has no temperature and the like.
+pub(crate) fn asleep_note(name: &str) -> String {
+    format!(
+        "{name} is powered down; it is not read until it wakes, so the agent does not keep it awake."
+    )
+}
+
 /// Device utilization not owned by any verified native host process.
 ///
 /// `device` is the device-level utilization. `host_procs` is the per-process

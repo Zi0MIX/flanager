@@ -26,7 +26,7 @@ use crate::CollectorConfig;
 use crate::device::{ANSWER_WAIT, DeviceThread, FIRST_WAIT, HOLD};
 use crate::docker::DockerMonitor;
 use crate::gpu::worker::NvmlMonitor;
-use crate::gpu::{frozen_note, vram_totals};
+use crate::gpu::{asleep_note, frozen_note, vram_totals};
 use flanager_proto::types::*;
 
 pub(crate) struct OsProvider {
@@ -154,7 +154,7 @@ impl OsProvider {
     /// Follow an NVIDIA driver that changes while the agent runs. Returns
     /// whether the GPU list was rebuilt.
     pub fn refresh_gpus(&mut self) -> bool {
-        self.nvml.tick(Instant::now(), false);
+        self.nvml.tick(Instant::now(), false, true);
         let drm_changed = std::mem::take(&mut self.drm_changed);
         if self.nvml.generation() == self.nvml_generation {
             return drm_changed;
@@ -284,10 +284,7 @@ impl OsProvider {
             let nv = self.nvml.sample(&|pid| pids.contains(&pid), &asleep);
             for (is_asleep, dev) in asleep.iter().zip(self.nvml.devices()) {
                 if *is_asleep {
-                    d.notes.push(format!(
-                        "{} is powered down (runtime suspend); it is not read until it wakes, so the agent does not keep it awake.",
-                        dev.name
-                    ));
+                    d.notes.push(asleep_note(&dev.name));
                 } else if self.nvml.frozen() {
                     d.notes.push(frozen_note(&dev.name));
                 }

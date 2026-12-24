@@ -62,6 +62,9 @@ pub struct Quick {
     pub util_pct: Option<f32>,
     /// Dedicated memory `(used, total)`.
     pub memory: Option<(u64, u64)>,
+    /// A program has the device open for compute alone. Windows only, where
+    /// the system cannot be relied on to show its load.
+    pub compute: bool,
 }
 
 /// One device's full reading, before attribution.
@@ -69,6 +72,8 @@ pub struct Quick {
 pub(super) struct RawDevice {
     pub(super) stats: GpuStats,
     procs: DeviceProcs,
+    /// A program has the device open for compute alone.
+    pub(super) compute: bool,
 }
 
 impl RawDevice {
@@ -80,6 +85,7 @@ impl RawDevice {
                 ..Default::default()
             },
             procs: DeviceProcs::default(),
+            compute: false,
         }
     }
 
@@ -177,6 +183,11 @@ impl Nvml {
                 Quick {
                     util_pct: util.ok().map(|u| u.gpu as f32),
                     memory: mem.ok().map(|m| (m.used, m.total)),
+                    compute: cfg!(windows)
+                        && compute_only(
+                            dev.running_compute_processes().ok().as_deref(),
+                            dev.running_graphics_processes().ok().as_deref(),
+                        ),
                 }
             })
             .collect();
@@ -221,7 +232,7 @@ impl Nvml {
                     Err(e) => state.power_ok = !is_permanent(&e),
                 }
             }
-            raw.procs = read_device_procs(&dev, state);
+            (raw.procs, raw.compute) = read_device_procs(&dev, state);
             out.push(raw);
         }
         health.check(out)
@@ -260,7 +271,10 @@ fn answers<T>(r: &Result<T, NvmlError>) -> bool {
 /// VM worker).
 pub(super) fn attribute(raw: Vec<RawDevice>, is_host_pid: &dyn Fn(u32) -> bool) -> NvmlSample {
     let mut out = NvmlSample::default();
-    for RawDevice { mut stats, procs } in raw {
+    for RawDevice {
+        mut stats, procs, ..
+    } in raw
+    {
         let host_util = procs.util.as_ref().map(|m| {
             m.iter()
                 .filter(|(pid, _)| is_host_pid(**pid))
@@ -299,7 +313,22 @@ fn is_permanent(e: &NvmlError) -> bool {
     )
 }
 
-fn read_device_procs(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) -> DeviceProcs {
+/// Whether a process is listed for compute but not for graphics. Windows
+/// lists ordinary graphics programs as both.
+fn compute_only(compute: Option<&[ProcessInfo]>, graphics: Option<&[ProcessInfo]>) -> bool {
+    let (Some(compute), Some(graphics)) = (compute, graphics) else {
+        return false;
+    };
+    compute
+        .iter()
+        .any(|c| graphics.iter().all(|g| g.pid != c.pid))
+}
+
+/// The processes, and whether any of them uses the device for compute alone.
+fn read_device_procs(
+    dev: &nvml_wrapper::Device<'_>,
+    state: &mut DeviceState,
+) -> (DeviceProcs, bool) {
     let mut procs = DeviceProcs::default();
 
     if state.proc_util_ok {
@@ -326,6 +355,7 @@ fn read_device_procs(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) ->
     // `_v3` entry points (driver R510+); older drivers just lose per-process VRAM.
     let compute = list_procs(&mut state.compute_ok, || dev.running_compute_processes());
     let graphics = list_procs(&mut state.graphics_ok, || dev.running_graphics_processes());
+    let compute_only = compute_only(compute.as_deref(), graphics.as_deref());
     if compute.is_some() || graphics.is_some() {
         procs.vram = Some(merge_vram(
             compute
@@ -334,7 +364,7 @@ fn read_device_procs(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) ->
                 .chain(graphics.into_iter().flatten()),
         ));
     }
-    procs
+    (procs, compute_only)
 }
 
 fn list_procs(
@@ -611,6 +641,7 @@ mod tests {
                 util: Some([(1, (20.0, 25.0)), (2, (60.0, 60.0))].into()),
                 vram: Some([(1, Some(300)), (2, Some(500))].into()),
             },
+            compute: false,
         };
         // PID 2 is a VM worker: listed, but its load stays unattributed.
         let s = attribute(vec![raw], &|pid| pid == 1);
