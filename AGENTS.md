@@ -148,19 +148,22 @@ only tested; a manual run of the workflow also builds the packages.
   driver while a card is in use, and say so in a note when it is left alone
   (Windows: `os/windows/sleep.rs`, Linux: `os/linux/power.rs`).
 - **A hardware driver must never interrupt flanager.** A device that stops
-  answering keeps its last readings, with a note, for `device::HOLD`; all other
-  readings go on.
+  answering keeps its last readings, with a note, for `device::HOLD`; after that
+  it has none, and the note says so. All other readings go on.
   - Take readings from the operating system where it has them. On Windows that
     is everything about GPUs except NVIDIA's power limit and the load of CUDA
     programs, which Windows' counters can miss entirely.
   - Reads that end up in a driver go through a `DeviceThread` (`device.rs`), so
-    that a call which never returns does not hold up the sampler.
+    that a call which never returns does not hold up the sampler. Each graphics
+    card has its own; on Linux all temperature sensors share one.
   - Vendor libraries can crash the process they are loaded in, for example when
     their driver is updated. Load them only in a helper process, as NVML in
     `gpu-worker` (`gpu/worker.rs`) and PawnIO in `ryzen-worker`. A program that
     calls `enable_helpers()` must route both commands. The Windows service's job
-    object limits its number of processes (`service/winsec.rs`); raise it for
-    any new helper.
+    object limits its number of processes (`service/winsec.rs`); raise it by two
+    for any new helper, so that a stuck one can be replaced.
+  - NVML wakes every card it opens. `gpu-worker` is told which ones are awake
+    and opens no others.
   - Drivers and adapters may come, go and change while flanager runs.
 - Keep **Hardware** view card and row heights stable when optional readings or
   status banners appear/disappear so scroll position does not jump (covered by

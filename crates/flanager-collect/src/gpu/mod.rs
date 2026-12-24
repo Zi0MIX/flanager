@@ -12,10 +12,15 @@
 pub(crate) mod nvml;
 pub mod worker;
 
-/// Shown while a device's readings are the last ones it gave.
-pub(crate) fn frozen_note(name: &str) -> String {
+/// Shown while a device does not answer, `since` some time.
+pub(crate) fn silent_note(name: &str, since: std::time::Instant) -> String {
+    let showing = if since.elapsed() < crate::device::HOLD {
+        "showing the last readings"
+    } else {
+        "there are no readings"
+    };
     format!(
-        "{name}: the graphics driver is not answering (it may be restarting or updating); showing the last readings."
+        "{name}: the graphics driver is not answering (it may be restarting or updating); {showing}."
     )
 }
 

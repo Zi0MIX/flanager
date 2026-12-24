@@ -23,16 +23,19 @@ client_cert = "certs/client.crt"
 client_key = "certs/client.key"
 
 # One entry per agent. `id` must match the agent's host_id and certificate
-# name, and is enough to find the agent on the local network, whatever its
-# address. A VPN address is learned while connected and used when away.
+# name. It is normally enough to find the agent on the same IPv4 network,
+# whatever its address: the agent must listen on all addresses at port 9420 and
+# be allowed to receive UDP there. Its other addresses, such as that of a VPN,
+# are learned while connected and used when away.
 [[hosts]]
 id = "laptop"
 display = "Laptop"
 tags = ["linux"]
 
 # `endpoints` are fixed addresses or DNS names, tried in order when the search
-# by ID finds nothing. They are needed for a host only ever reached over a VPN
-# or through a forwarded port. ":9420" is added when no port is given.
+# by ID finds nothing. Set them for a first contact over a VPN or from another
+# subnet, for a forwarded or different port, and where UDP is blocked. ":9420"
+# is added when no port is given.
 [[hosts]]
 id = "build-server"
 display = "Build-Server"

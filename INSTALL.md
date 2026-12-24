@@ -87,9 +87,10 @@ Rules:
 - `agent install` rejects config or certificate files writable or owned by any
   user other than `root`.
 - `agent install` does not modify `firewalld` or `ufw`. Open TCP 9420 manually
-  and restrict it to trusted viewer IPs when possible. Open UDP 9420 for the
-  local network too, so that viewers find the host by its ID; without it they
-  need its address in `endpoints`.
+  and restrict it to trusted viewer IPs when possible. TCP carries the
+  authenticated connection. Open UDP 9420 as well, for the trusted local subnet
+  only, if viewers are to find the host by its ID; without it they need its
+  address in `endpoints`.
 
 With the package and the host's `pki/<host-id>` files in the current directory:
 
@@ -123,6 +124,9 @@ changing them):
 - `docker_endpoint = "/var/run/docker.sock"` — opt-in Docker metrics. Adds the
   root-equivalent `docker` group to the systemd unit. Set `""` and reinstall to
   disable and remove the group grant.
+- `discoverable = false` — do not answer viewers that look for this host by its
+  ID. They then need `endpoints` or an address they remember. Remove the
+  setting before going back to 0.2.2 or older, which reject it.
 - `full_process_visibility = true` — grants `CAP_DAC_READ_SEARCH` (allows
   reading any file) so other users' per-process disk I/O and GPU usage appear.
 - `allow_actions = true` — grants `CAP_KILL` for remote process termination.
@@ -200,9 +204,12 @@ binary belongs in a stable directory, with a launcher you create yourself.
    - Linux: `~/.config/flanager/certs/`
 2. Copy `ca.crt`, `client.crt`, and `client.key` into `certs/`.
 3. Copy `examples/flanager.toml` to the config directory and configure
-   `[[hosts]]`. The `id` is enough for agents on the same network. Add
-   `endpoints` for those only reached over a VPN, another subnet or a
-   forwarded port.
+   `[[hosts]]`. On the same IPv4 network the `id` is normally enough: the
+   viewer asks for it by UDP broadcast, then tries `endpoints`, addresses the
+   host reported earlier, and the `id` as a DNS name. Add `endpoints` for
+   agents up to 0.2.2, for a first contact over a VPN or from another subnet,
+   for a port other than 9420 or a forwarded one, and where UDP is blocked or
+   `discoverable` is off.
    - If you maintain a `fleet.json` inventory, run:
      `flanager import-fleet --input fleet.json --output <path-to-flanager.toml>`
      Re-running it updates `[[hosts]]` while preserving `[ui]`, `[tls]`,

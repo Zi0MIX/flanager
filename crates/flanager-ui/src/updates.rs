@@ -435,6 +435,13 @@ impl Updates {
         s.own_busy() || s.agents_busy()
     }
 
+    /// The update waits for this process to end. Not under a running agent
+    /// update: that would cut off the package half way through.
+    pub fn must_restart(&self) -> bool {
+        let s = self.worker.shared.lock();
+        s.own == Own::Restart && !s.agents_busy()
+    }
+
     /// End this process for the update. Returns only if the new version could
     /// not be started; on Windows the caller must still quit, because the
     /// installer is waiting for it.
@@ -443,13 +450,8 @@ impl Updates {
     }
 
     pub fn dialog(&mut self, ctx: &egui::Context, fleet: &Fleet) -> Next {
-        // Not restarting under a running agent update: that would cut off
-        // the package half way through.
-        {
-            let s = self.worker.shared.lock();
-            if s.own == Own::Restart && !s.agents_busy() {
-                return Next::Restart;
-            }
+        if self.must_restart() {
+            return Next::Restart;
         }
         if !self.open {
             return Next::Nothing;

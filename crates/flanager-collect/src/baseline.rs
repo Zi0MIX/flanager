@@ -103,7 +103,9 @@ impl SystemCollector {
             .is_some_and(|t| t.elapsed() < PROC_STALE_AFTER)
     }
 
-    fn sample_common(&mut self) -> (HostSummary, Option<f64>) {
+    /// `detail_follows`: the provider's `detail` is called next and fills in
+    /// the GPU figures, so that no device is asked twice.
+    fn sample_common(&mut self, detail_follows: bool) -> (HostSummary, Option<f64>) {
         let elapsed = self.clock.tick();
         self.sys
             .refresh_cpu_specifics(CpuRefreshKind::nothing().with_cpu_usage());
@@ -156,7 +158,8 @@ impl SystemCollector {
             self.os.refine_static(&mut self.info);
         }
         let fresh = self.procs_fresh();
-        self.os.summary(&mut summary, elapsed, fresh);
+        self.os
+            .summary(&mut summary, elapsed, fresh, detail_follows);
         (summary, elapsed)
     }
 
@@ -284,14 +287,14 @@ impl Collector for SystemCollector {
     }
 
     fn sample_summary(&mut self) -> HostSummary {
-        self.sample_common().0
+        self.sample_common(false).0
     }
 
     fn sample_detail(&mut self) -> HostDetail {
         // CPU counters first: refreshing processes also reads them, and
         // sysinfo skips a second read within 200 ms, which would leave the
         // per-core figures without a delta (always 0).
-        let (mut summary, elapsed) = self.sample_common();
+        let (mut summary, elapsed) = self.sample_common(true);
         let processes = self.sample_processes();
         self.proc_count = processes.len() as u32;
         summary.process_count = self.proc_count;

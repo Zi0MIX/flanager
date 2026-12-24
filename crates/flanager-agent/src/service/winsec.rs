@@ -37,11 +37,12 @@ pub fn limit_own_resources(memory: usize) -> Vec<String> {
             // the job. Only a child created with the breakaway flag does.
             | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
-        // This process and its GPU worker.
-        info.BasicLimitInformation.ActiveProcessLimit = 2;
+        // This process, and for each worker the next one as well: one that is
+        // stuck in a driver may take its time to die.
+        info.BasicLimitInformation.ActiveProcessLimit = 1 + 2;
         #[cfg(target_arch = "x86_64")]
         if flanager_collect::ryzen_installed() {
-            info.BasicLimitInformation.ActiveProcessLimit += 1;
+            info.BasicLimitInformation.ActiveProcessLimit += 2;
         }
         info.JobMemoryLimit = memory;
         if let Err(e) = SetInformationJobObject(

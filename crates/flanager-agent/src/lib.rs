@@ -92,12 +92,15 @@ fn run_with_ready(
         core.shared.report_addresses(cfg.listen);
         if cfg.discoverable {
             // Viewers can still use a fixed address, so this is never fatal.
-            let keys = FleetKeys::load(&cfg.tls.ca_cert)?;
-            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, cfg.listen.port())).await {
-                Ok(socket) => drop(tokio::spawn(find::serve(socket, keys, cfg.host_id.clone()))),
-                Err(e) => warn!(
-                    "viewers cannot find this host by its ID: cannot listen on UDP {}: {e}",
-                    cfg.listen.port()
+            let port = cfg.listen.port();
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await;
+            match (FleetKeys::load(&cfg.tls.ca_cert), socket) {
+                (Ok(keys), Ok(socket)) => {
+                    drop(tokio::spawn(find::serve(socket, keys, cfg.host_id.clone())))
+                }
+                (Err(e), _) => warn!("viewers cannot find this host by its ID: {e}"),
+                (_, Err(e)) => warn!(
+                    "viewers cannot find this host by its ID: cannot listen on UDP {port}: {e}"
                 ),
             }
         }

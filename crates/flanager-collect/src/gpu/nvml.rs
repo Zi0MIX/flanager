@@ -46,6 +46,47 @@ pub struct NvmlSample {
     pub processes: HashMap<u32, ProcGpu>,
 }
 
+/// The NVIDIA cards that may be opened, because they are not powered down.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Awake {
+    /// Nothing is known about the cards here, or none ever sleeps.
+    #[cfg_attr(windows, allow(dead_code))]
+    All,
+    /// These `cards` of the `of` present, numbered by PCI address like NVML
+    /// does. Its documentation does not promise that order, so a card is still
+    /// recognized by the address NVML reports.
+    Only { of: usize, cards: Vec<usize> },
+}
+
+impl Awake {
+    pub fn any(&self) -> bool {
+        !matches!(self, Self::Only { cards, .. } if cards.is_empty())
+    }
+
+    /// Whether all of `other` are in here.
+    pub fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, _) => true,
+            (Self::Only { of, cards }, Self::Only { of: n, cards: c }) => {
+                of == n && c.iter().all(|i| cards.contains(i))
+            }
+            (Self::Only { .. }, Self::All) => false,
+        }
+    }
+
+    /// The device indices to open when NVML counts `count`.
+    fn indices(&self, count: u32) -> Vec<u32> {
+        match self {
+            Self::Only { of, cards } if *of == count as usize => {
+                cards.iter().map(|&i| i as u32).collect()
+            }
+            // NVML sees other cards than the system: no telling which is
+            // which.
+            _ => (0..count).collect(),
+        }
+    }
+}
+
 /// What identifies a device, read once when NVML loads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -89,6 +130,32 @@ impl RawDevice {
         }
     }
 
+    /// There is no reading in it.
+    pub(super) fn is_silent(&self) -> bool {
+        self.stats.util_pct.is_none() && self.stats.vram_used_bytes.is_none()
+    }
+
+    /// A device that is powered down: no load, and nothing else is known.
+    pub(super) fn idle(&mut self) {
+        *self = Self {
+            stats: GpuStats {
+                name: std::mem::take(&mut self.stats.name),
+                util_pct: Some(0.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn with_quick(&self, q: Quick) -> Self {
+        let mut new = self.clone();
+        new.compute = q.compute;
+        new.stats.util_pct = q.util_pct;
+        new.stats.vram_used_bytes = q.memory.map(|m| m.0);
+        new.stats.vram_total_bytes = q.memory.map(|m| m.1);
+        new
+    }
+
     /// `(pid, utilization)` of the processes seen using the device.
     pub(super) fn process_load(&self) -> impl Iterator<Item = (u32, f32)> {
         self.procs
@@ -115,6 +182,8 @@ struct DeviceProcs {
 
 #[derive(Debug)]
 struct DeviceState {
+    /// NVML's own number.
+    index: u32,
     info: DeviceInfo,
     /// Newest `nvmlDeviceGetProcessUtilization` sample timestamp seen.
     last_seen_ts: u64,
@@ -131,15 +200,19 @@ pub(super) struct Nvml {
 }
 
 impl Nvml {
-    /// Load and initialize NVML, or say why there is nothing to read.
-    pub fn load() -> Result<Self, String> {
+    /// Load NVML and open the cards that are `awake` (which wakes a card, but
+    /// none other), or say why there is nothing to read.
+    pub fn load(awake: &Awake) -> Result<Self, String> {
         let nvml = load().map_err(|e| e.to_string())?;
         let count = nvml.device_count().map_err(|e| e.to_string())?;
-        let devices: Vec<DeviceState> = (0..count)
+        let devices: Vec<DeviceState> = awake
+            .indices(count)
+            .into_iter()
             .map(|i| {
                 let dev = nvml.device_by_index(i);
                 let dev = dev.as_ref().ok();
                 DeviceState {
+                    index: i,
                     info: DeviceInfo {
                         name: dev
                             .and_then(|d| d.name().ok())
@@ -162,7 +235,7 @@ impl Nvml {
         Ok(Self { nvml, devices })
     }
 
-    /// Devices in NVML index order.
+    /// The open devices in NVML index order. Requests number them like this.
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.devices.iter().map(|d| d.info.clone()).collect()
     }
@@ -173,7 +246,8 @@ impl Nvml {
         let out = indices
             .iter()
             .map(|&idx| {
-                let Ok(dev) = self.nvml.device_by_index(idx as u32) else {
+                let state = self.devices.get(idx);
+                let Some(dev) = state.and_then(|s| self.nvml.device_by_index(s.index).ok()) else {
                     health.add(false);
                     return Quick::default();
                 };
@@ -207,7 +281,7 @@ impl Nvml {
                 out.push(raw);
                 continue;
             }
-            let Ok(dev) = self.nvml.device_by_index(idx as u32) else {
+            let Ok(dev) = self.nvml.device_by_index(state.index) else {
                 health.add(false);
                 out.push(raw);
                 continue;
@@ -375,21 +449,9 @@ fn list_procs(
         return None;
     }
     match query() {
-        Ok(v) => {
-            // Under Windows WDDM every entry reports memory as unavailable;
-            // the lists then carry nothing per-process utilization lacks, so
-            // stop paying for them.
-            if !v.is_empty()
-                && v.iter()
-                    .all(|p| p.used_gpu_memory == UsedGpuMemory::Unavailable)
-            {
-                tracing::debug!(
-                    "NVML per-process memory unavailable (WDDM); list queries disabled"
-                );
-                *ok = false;
-            }
-            Some(v)
-        }
+        // Under Windows WDDM no entry tells its memory, but the lists are
+        // still needed to recognize compute programs.
+        Ok(v) => Some(v),
         Err(e) => {
             if is_permanent(&e) {
                 *ok = false;
@@ -649,6 +711,41 @@ mod tests {
         assert_eq!(s.devices[0].unattributed_vram_bytes, Some(700));
         assert_eq!(s.processes[&1].util_pct, Some(25.0));
         assert_eq!(s.processes[&2].vram_bytes, Some(500));
+    }
+
+    #[test]
+    fn compute_programs_are_recognized_every_time() {
+        // What Windows answers: no memory for any process.
+        let list = |pids: &[u32]| {
+            let of = |&pid| ProcessInfo {
+                pid,
+                used_gpu_memory: UsedGpuMemory::Unavailable,
+                gpu_instance_id: None,
+                compute_instance_id: None,
+            };
+            Ok(pids.iter().map(of).collect::<Vec<_>>())
+        };
+        let mut ok = true;
+        for _ in 0..2 {
+            let compute = list_procs(&mut ok, || list(&[1, 2]));
+            let graphics = list_procs(&mut ok, || list(&[1]));
+            assert!(compute_only(compute.as_deref(), graphics.as_deref()));
+        }
+    }
+
+    #[test]
+    fn only_cards_that_are_awake_are_opened() {
+        let only = |of, cards: &[usize]| Awake::Only {
+            of,
+            cards: cards.to_vec(),
+        };
+        assert_eq!(only(3, &[0, 2]).indices(3), [0, 2]);
+        assert_eq!(only(2, &[1]).indices(3), [0, 1, 2], "cannot tell which");
+        assert_eq!(Awake::All.indices(2), [0, 1]);
+        assert!(!only(1, &[]).any() && Awake::All.any());
+        assert!(only(3, &[0, 2]).covers(&only(3, &[2])));
+        assert!(!only(3, &[0]).covers(&only(3, &[2])));
+        assert!(!only(3, &[0]).covers(&only(2, &[0])), "a card was added");
     }
 
     #[test]

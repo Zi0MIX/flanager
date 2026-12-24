@@ -68,6 +68,17 @@ impl ConnectError {
     pub fn is_auth(&self) -> bool {
         matches!(self, ConnectError::Auth { .. })
     }
+
+    /// Something of ours answered, so the address was right and this is what
+    /// keeps the host from being shown.
+    fn is_from_agent(&self) -> bool {
+        matches!(
+            self,
+            ConnectError::Auth { .. }
+                | ConnectError::VersionMismatch { .. }
+                | ConnectError::Agent { .. }
+        )
+    }
 }
 
 pub type Reader = ReadHalf<TlsStream<TcpStream>>;
@@ -291,7 +302,7 @@ impl Target {
                 tried.push(ep.clone());
             }
         }
-        let error =
+        let mut error =
             match connect_any(&tried, &self.host_id, self.tls.clone(), &self.client_name).await {
                 Ok(conn) => return Ok(conn),
                 Err(ConnectError::NoEndpoints) => ConnectError::NotFound,
@@ -299,7 +310,8 @@ impl Target {
             };
 
         // Addresses from the last visit, and the ID as a name, which many VPNs
-        // and routers resolve. These are guesses: their errors say nothing.
+        // and routers resolve. These are guesses: that nobody or somebody else
+        // is there says nothing.
         let mut guesses = finder.remembered(&self.host_id);
         guesses.push(format!("{}:{DEFAULT_PORT}", self.host_id));
         guesses.retain(|g| !tried.contains(g));
@@ -312,8 +324,10 @@ impl Target {
             });
         }
         while let Some(result) = trying.join_next().await {
-            if let Ok(Ok(conn)) = result {
-                return Ok(conn);
+            match result {
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err(e)) if e.is_from_agent() => error = worse(error, e),
+                _ => {}
             }
         }
         Err(error)

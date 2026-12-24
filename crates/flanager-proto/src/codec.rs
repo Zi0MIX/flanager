@@ -195,6 +195,7 @@ pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, C
     {
         let (addresses, rest) = postcard::take_from_bytes(bytes)?;
         host_info.addresses = addresses;
+        host_info.addresses.truncate(crate::find::MAX_ADDRESSES);
         tail = rest;
     }
     if let ServerMsg::Detail(d) = &mut msg

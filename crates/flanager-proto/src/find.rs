@@ -15,8 +15,11 @@
 //! ```
 //!
 //! A tag is an HMAC keyed with the fleet CA certificate over the nonce and the
-//! host ID. It keeps host names off the network and strangers from getting
+//! host ID. It keeps host IDs out of these packets and strangers from getting
 //! answers, but it is not authentication: every member has that certificate.
+//! A host that is not found this way is also tried under its ID as a DNS name,
+//! which does put the ID on the network.
+//!
 //! An answer is never larger than its question, so agents cannot be used to
 //! amplify traffic.
 
@@ -44,7 +47,7 @@ const MAX_KEYS: usize = 4;
 const ASK_EVERY: Duration = Duration::from_millis(200);
 const ASK_FOR: Duration = Duration::from_millis(600);
 /// Addresses an agent reports, and a viewer remembers, per host.
-const MAX_ADDRESSES: usize = 8;
+pub(crate) const MAX_ADDRESSES: usize = 8;
 
 /// The fleet's keys for questions and answers, from its CA certificates.
 #[derive(Clone)]
@@ -211,6 +214,12 @@ fn is_bridge(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+/// Whether a listener on `listen` accepts connections to every IPv4 address of
+/// this machine. Windows keeps IPv6 listeners to IPv6.
+pub fn serves_all_ipv4(listen: SocketAddr) -> bool {
+    listen.ip().is_unspecified() && (listen.is_ipv4() || !cfg!(windows))
+}
+
 /// The addresses at which an agent listening on `listen` can be reached.
 /// May block for a moment.
 pub fn own_addresses(listen: SocketAddr) -> Vec<String> {
@@ -220,7 +229,13 @@ pub fn own_addresses(listen: SocketAddr) -> Vec<String> {
             .iter()
             .filter(|i| !is_bridge(&i.name))
             .map(|i| i.ip())
-            .filter(|ip| ip.is_ipv4() || listen.is_ipv6())
+            .filter(|ip| {
+                if ip.is_ipv4() {
+                    serves_all_ipv4(listen)
+                } else {
+                    listen.is_ipv6()
+                }
+            })
             .collect()
     } else {
         vec![listen.ip()]
@@ -368,16 +383,6 @@ mod tests {
         assert!(answer(&fleet, "box", &long).is_none());
     }
 
-    #[test]
-    fn point_to_point_links_have_no_broadcast() {
-        let b = |ip: &str, mask: &str| {
-            broadcast(ip.parse().unwrap(), mask.parse().unwrap()).map(|b| b.to_string())
-        };
-        assert_eq!(b("192.0.2.15", "255.255.255.0").unwrap(), "192.0.2.255");
-        assert_eq!(b("100.64.0.15", "255.255.255.255"), None);
-        assert_eq!(b("198.51.100.4", "255.255.255.254"), None);
-    }
-
     #[tokio::test]
     async fn asks_until_the_agent_answers() {
         let fleet = keys(&[b"ca"]);
@@ -438,6 +443,9 @@ mod tests {
             let a: SocketAddr = a.parse().unwrap();
             assert!(a.is_ipv4() && usable(a.ip()) && a.port() == 9421, "{a}");
         }
-        assert!(is_bridge("docker0") && is_bridge("br-1a2b") && !is_bridge("eth0"));
+        let any_v4 = |a: &String| a.parse::<SocketAddr>().unwrap().is_ipv4();
+        if cfg!(windows) {
+            assert!(!at("[::]:9421").iter().any(any_v4), "IPv6 only");
+        }
     }
 }

@@ -97,6 +97,12 @@ impl Rest {
         }
     }
 
+    /// The driver was asked, or there is nobody to ask, and nothing is known
+    /// about its load. What was known of it before stands.
+    pub fn unanswered(&mut self, now: Instant, vram: u64) {
+        self.checked = Some((now, vram));
+    }
+
     /// The driver has answered.
     pub fn answered(&mut self, now: Instant, vram: u64, load: bool, compute: bool) {
         self.checked = Some((now, vram));
@@ -268,6 +274,24 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_without_answers_does_not_keep_the_card_awake() {
+        let t = Instant::now();
+        let mut r = Rest::default();
+        r.unanswered(t, 0);
+        assert_eq!(
+            r.access(t + s(1), true, Some(false), false, 0),
+            Access::Resting
+        );
+        // Unless a compute program was seen on it.
+        r.answered(t + s(2), 0, false, true);
+        r.unanswered(t + s(3), 0);
+        assert_eq!(
+            r.access(t + s(4), true, Some(false), false, 0),
+            Access::Open
+        );
+    }
+
+    #[test]
     fn load_is_followed_for_a_while() {
         let t = Instant::now();
         let mut r = Rest::default();
@@ -306,17 +330,15 @@ mod tests {
         assert_eq!(is_low_power(4), Some(true));
     }
 
+    /// The graphics kernel and the Plug and Play manager must mean the same
+    /// card by an address. Says nothing on a PC without a PCI graphics card.
     #[test]
-    fn finds_the_display_adapters_of_this_pc() {
-        for d in display_adapters() {
-            let (Some(bus), Some(address)) = (
-                d.number(&DEVPKEY_Device_BusNumber),
-                d.number(&DEVPKEY_Device_Address),
-            ) else {
-                continue; // not a PCI device
-            };
-            let pci = (bus, address >> 16, address & 0xffff);
-            assert!(Device::display_adapter(pci).is_some());
+    fn every_graphics_card_has_a_power_state() {
+        for adapter in super::super::gpu::enum_adapters() {
+            if let Some(pci) = super::super::kmt::pci_address(adapter.luid) {
+                let device = Device::display_adapter(pci).expect("same address");
+                assert!(device.powered_down().is_some());
+            }
         }
         assert_eq!(Device::display_adapter((u32::MAX, 0, 0)), None);
     }

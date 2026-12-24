@@ -550,16 +550,25 @@ fn unit_config(unit: &str) -> Option<PathBuf> {
 /// UDP lets viewers on the local network find this host by its ID.
 fn firewall_hint(port: u16, discoverable: bool) {
     let udp = |rule: String| if discoverable { rule } else { String::new() };
+    let udp_note = || {
+        if discoverable {
+            println!(
+                "UDP is only used to find this host on the local network; limit both rules to the subnets or the zone you trust."
+            );
+        }
+    };
     if run_cmd("systemctl", &["is-active", "--quiet", "firewalld"]).is_ok() {
         println!(
             "firewalld is active; to accept clients run:\n  firewall-cmd --permanent --add-port={port}/tcp{} && firewall-cmd --reload",
             udp(format!(" --add-port={port}/udp"))
         );
+        udp_note();
     } else if Path::new("/usr/sbin/ufw").exists() {
         println!(
             "if ufw is enabled, allow clients with:\n  ufw allow {port}/tcp{}",
             udp(format!(" && ufw allow {port}/udp"))
         );
+        udp_note();
     }
 }
 

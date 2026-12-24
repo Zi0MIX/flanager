@@ -16,7 +16,14 @@ impl OsProvider {
         false
     }
 
-    pub fn summary(&mut self, _s: &mut HostSummary, _elapsed: Option<f64>, _procs_fresh: bool) {}
+    pub fn summary(
+        &mut self,
+        _s: &mut HostSummary,
+        _elapsed: Option<f64>,
+        _procs_fresh: bool,
+        _detail_follows: bool,
+    ) {
+    }
 
     pub fn native_processes(&mut self) -> Option<Vec<ProcessRow>> {
         None

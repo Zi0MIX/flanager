@@ -1098,7 +1098,7 @@ fn top_processes(
             .gpus
             .iter()
             .filter_map(|g| g.unattributed_util_pct)
-            .max_by(|a, b| a.total_cmp(b));
+            .reduce(|a, b| a + b);
         let vram: Option<u64> = d
             .gpus
             .iter()

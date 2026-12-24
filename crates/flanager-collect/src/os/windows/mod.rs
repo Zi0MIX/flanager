@@ -11,7 +11,8 @@
 //! - GPUs, for every vendor alike: load, memory and per-process use from the
 //!   WDDM PDH counters, temperature and power from the graphics kernel, with
 //!   load no native host process owns reported as unattributed. They are read
-//!   on a [`crate::device::DeviceThread`]; no vendor library is loaded;
+//!   on [`crate::device::DeviceThread`]s. No vendor library is loaded in this
+//!   process: NVML, for CUDA load and NVIDIA power limits, runs in a helper;
 //! - OS version from the registry (`Windows 11 Pro 24H2 (build 26100.4061)`).
 //!
 //! CPU telemetry is optional via PawnIO.
@@ -95,7 +96,8 @@ impl OsProvider {
     }
 
     /// Bring `gpus` up to date. Without an answer it stays as it is, and
-    /// after [`HOLD`] the cards remain without readings.
+    /// after [`HOLD`] the cards remain without readings. Only ask once per
+    /// sample: a card that is left alone while idle is open for one request.
     fn read_gpus(&mut self, tier: Tier, wait: std::time::Duration) {
         match self.gpu_reader.ask(tier, wait) {
             Some(new) => {
@@ -106,14 +108,14 @@ impl OsProvider {
                 self.gpus = new;
                 self.gpus_at = Instant::now();
             }
-            None if self.gpus_at.elapsed() >= HOLD => {
-                self.gpus.cards.iter_mut().for_each(cards::Card::clear);
-                self.gpus.pdh = Default::default();
-            }
             None => {
                 let since = self.gpus_at;
                 for c in &mut self.gpus.cards {
                     c.frozen.get_or_insert(since);
+                }
+                if since.elapsed() >= HOLD {
+                    self.gpus.cards.iter_mut().for_each(cards::Card::clear);
+                    self.gpus.pdh = Default::default();
                 }
             }
         }
@@ -147,7 +149,13 @@ impl OsProvider {
         self.procs.sample(&mut self.sids)
     }
 
-    pub fn summary(&mut self, s: &mut HostSummary, _elapsed: Option<f64>, procs_fresh: bool) {
+    pub fn summary(
+        &mut self,
+        s: &mut HostSummary,
+        _elapsed: Option<f64>,
+        procs_fresh: bool,
+        detail_follows: bool,
+    ) {
         #[cfg(target_arch = "x86_64")]
         if let Some(monitor) = &mut self.ryzen {
             monitor.summary(s);
@@ -171,10 +179,12 @@ impl OsProvider {
             s.process_count = pi.process_count;
         }
 
-        self.read_gpus(Tier::Summary, ANSWER_WAIT);
-        let cards = &self.gpus.cards;
-        s.set_gpu_load(cards.iter().map(|c| c.util_pct));
-        (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) = gpu_memory(cards);
+        if !detail_follows {
+            self.read_gpus(Tier::Summary, ANSWER_WAIT);
+            let cards = &self.gpus.cards;
+            s.set_gpu_load(cards.iter().map(|c| c.util_pct));
+            (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) = gpu_memory(cards);
+        }
 
         if let Some(d) = &self.docker {
             s.container_running = d.running_count();
@@ -295,12 +305,13 @@ impl OsProvider {
             d.summary.gpu_vram_used_bytes,
             d.summary.gpu_vram_total_bytes,
         ) = gpu_memory(cards);
-        d.notes.extend(
-            cards
-                .iter()
-                .filter(|c| c.frozen.is_some())
-                .map(|c| crate::gpu::frozen_note(&c.name)),
-        );
+        d.notes.extend(cards.iter().filter_map(|c| {
+            let sensors = c
+                .sensors_silent
+                .map(|t| (format!("{} temperature and power", c.name), t));
+            let (what, since) = c.frozen.map(|t| (c.name.clone(), t)).or(sensors)?;
+            Some(crate::gpu::silent_note(&what, since))
+        }));
         d.notes.extend(cards.iter().filter_map(|c| match c.access {
             Access::Open => None,
             Access::Down => Some(crate::gpu::asleep_note(&c.name)),
@@ -437,7 +448,7 @@ mod tests {
         p.refine_static(&mut info);
         assert!(info.os_version.starts_with("Windows"));
         let mut s = HostSummary::default();
-        p.summary(&mut s, None, false);
+        p.summary(&mut s, None, false, false);
         assert!(s.process_count > 0);
     }
 }

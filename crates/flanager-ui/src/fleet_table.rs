@@ -35,7 +35,13 @@ const COLS: [(FleetCol, &str, f32, bool, Option<&str>); 12] = [
     (FleetCol::State, "STATE", 130.0, false, None),
     (FleetCol::Cpu, "CPU", 92.0, false, None),
     (FleetCol::Ram, "RAM", 150.0, false, None),
-    (FleetCol::Gpu, "GPU", 84.0, false, Some("Busiest GPU")),
+    (
+        FleetCol::Gpu,
+        "GPU",
+        84.0,
+        false,
+        Some("GPU load, added up: 100% for each card"),
+    ),
     (
         FleetCol::GpuMem,
         "GPU MEM",

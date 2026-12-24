@@ -6,7 +6,8 @@
 //! power stands for. Without the worker, Windows' figures remain.
 //!
 //! Drivers are only asked about a card when [`Rest`] allows it, so that a
-//! laptop's discrete GPU can power down.
+//! laptop's discrete GPU can power down. The sensors of each card are read on
+//! a thread of its own, so that one stuck driver leaves the others alone.
 //!
 //! A driver update takes the adapter away and brings it back under another
 //! LUID. Its card keeps its last readings meanwhile, for up to [`HOLD`].
@@ -17,8 +18,12 @@ use std::time::{Duration, Instant};
 use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
 use super::kmt::{self, PciAddress};
 use super::sleep::{Access, Device, Rest};
-use crate::device::{HOLD, Reader};
+use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader};
+use crate::gpu::nvml::Awake;
 use crate::gpu::worker::NvmlMonitor;
+
+/// Several cards may have to be waited for within one [`ANSWER_WAIT`].
+const SENSOR_WAIT: Duration = Duration::from_millis(ANSWER_WAIT.as_millis() as u64 / 4);
 
 /// When NVML has not answered for this long, a card that still shows its load
 /// is marked as frozen.
@@ -47,6 +52,8 @@ pub struct Card {
     pub access: Access,
     /// Since when the readings are the last ones before the card went silent.
     pub frozen: Option<Instant>,
+    /// Since when only temperature and power have not been answered.
+    pub sensors_silent: Option<Instant>,
 }
 
 impl Card {
@@ -60,7 +67,6 @@ impl Card {
         self.vram_used = None;
         self.temp_c = None;
         self.power_watts = None;
-        self.frozen = None;
     }
 
     fn is(&self, other: &Card) -> bool {
@@ -89,6 +95,9 @@ struct Slot {
     device: Option<Device>,
     rest: Rest,
     access: Access,
+    /// Asks for temperature and power, by LUID.
+    sensors: DeviceThread<u64, (Option<f32>, Option<f32>)>,
+    sensors_silent: Option<Instant>,
 }
 
 struct Cards {
@@ -97,7 +106,6 @@ struct Cards {
     pdh: Option<PdhGpu>,
     nvml: NvmlMonitor,
     nvml_generation: u64,
-    nvml_answers: u64,
     /// Watts at 100% power.
     limits: HashMap<PciAddress, f32>,
     has_battery: bool,
@@ -116,7 +124,6 @@ impl Cards {
             pdh: open_pdh(&slots),
             slots,
             nvml_generation: nvml.generation(),
-            nvml_answers: nvml.answers(),
             nvml,
             limits: HashMap::new(),
             has_battery: super::sys::has_battery(),
@@ -132,8 +139,7 @@ impl Cards {
             None => PdhGpuSample::default(),
         };
         self.allow_access(now, &mut pdh);
-        let wanted = |s: &Slot| s.adapter.nvidia && s.access == Access::Open;
-        self.nvml.tick(now, changed, self.slots.iter().any(wanted));
+        self.nvml.tick(now, changed, &awake(&self.slots));
         if self.nvml.generation() != self.nvml_generation {
             self.nvml_generation = self.nvml.generation();
             self.limits
@@ -146,7 +152,6 @@ impl Cards {
         }
 
         let held = self.add_nvml(now, tier, &mut pdh);
-        let nvml = self.nvml.available();
         let fresh = self
             .slots
             .iter_mut()
@@ -154,11 +159,12 @@ impl Cards {
                 let a = &s.adapter;
                 let (vram_used, vram_total) = a.vram(Some(&pdh));
                 let (temp_c, power_pct) = if tier == Tier::Detail && s.access == Access::Open {
-                    if !(nvml && a.nvidia) {
-                        // Nothing else is ever asked about this card.
-                        s.rest.answered(now, vram_in_use(&pdh, a), false, false);
-                    }
-                    kmt::temperature_and_power(a.luid)
+                    let answer = s.sensors.ask(a.luid, SENSOR_WAIT);
+                    s.sensors_silent = match answer {
+                        Some(_) => None,
+                        None => s.sensors_silent.or(Some(now)),
+                    };
+                    answer.unwrap_or_default()
                 } else {
                     (None, None)
                 };
@@ -175,14 +181,15 @@ impl Cards {
                     power_watts: limit.zip(power_pct).map(|(l, p)| l * p / 100.0),
                     access: s.access,
                     frozen: None,
+                    sensors_silent: s.sensors_silent.filter(|_| s.access == Access::Open),
                 }
             })
             .collect();
         self.last = hold(std::mem::take(&mut self.last), fresh, tier, now);
-        if let Some(since) = self.nvml.silent_since()
-            && now.saturating_duration_since(since) >= NVML_LATE
-        {
-            for c in self.last.iter_mut().filter(|c| held.contains(&c.luid)) {
+        for (luid, since) in held {
+            if now.saturating_duration_since(since) >= NVML_LATE
+                && let Some(c) = self.last.iter_mut().find(|c| c.luid == luid)
+            {
                 c.frozen.get_or_insert(since);
             }
         }
@@ -194,6 +201,7 @@ impl Cards {
 
     /// Decide which cards may be asked anything this time.
     fn allow_access(&mut self, now: Instant, pdh: &mut PdhGpuSample) {
+        // Also a desktop on a UPS; its card is then only left alone while idle.
         let laptop = self.has_battery && self.slots.iter().any(|s| s.adapter.is_integrated());
         for s in self.slots.iter_mut().filter(|s| !s.adapter.is_integrated()) {
             let known = pdh.device_util.get(&s.adapter.luid).copied();
@@ -217,8 +225,13 @@ impl Cards {
     }
 
     /// Complete the load in `pdh` with NVML's. Returns the adapters that show
-    /// NVML's last reading because it is not answering.
-    fn add_nvml(&mut self, now: Instant, tier: Tier, pdh: &mut PdhGpuSample) -> Vec<u64> {
+    /// NVML's last reading because it is not answering, and since when.
+    fn add_nvml(
+        &mut self,
+        now: Instant,
+        tier: Tier,
+        pdh: &mut PdhGpuSample,
+    ) -> Vec<(u64, Instant)> {
         // The slot of each device that may be asked.
         let slots: Vec<Option<usize>> = self
             .nvml
@@ -233,9 +246,17 @@ impl Cards {
             .collect();
         let asleep: Vec<bool> = slots.iter().map(Option::is_none).collect();
         self.nvml.refresh(tier == Tier::Detail, &asleep);
-        let answered = self.nvml.answers() != self.nvml_answers;
-        self.nvml_answers = self.nvml.answers();
-        let silent = self.nvml.silent_since().is_some();
+        // A card counts as looked at when NVML has answered for it, or when
+        // there is no answer to expect: reading its sensors on and on would
+        // keep it awake.
+        let fresh = self.nvml.take_fresh();
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            let expected = s.adapter.nvidia
+                && (self.nvml.starting() || self.nvml.ready() && slots.contains(&Some(i)));
+            if tier == Tier::Detail && s.access == Access::Open && !expected {
+                s.rest.unanswered(now, vram_in_use(pdh, &s.adapter));
+            }
+        }
         let mut held = Vec::new();
         for (i, slot) in slots.into_iter().enumerate() {
             let Some(slot) = slot.map(|s| &mut self.slots[s]) else {
@@ -243,17 +264,17 @@ impl Cards {
             };
             let luid = slot.adapter.luid;
             let (util, procs) = self.nvml.load(i);
-            if let Some(u) = util.filter(|_| answered) {
+            if fresh[i] {
                 let vram = vram_in_use(pdh, &slot.adapter);
-                slot.rest
-                    .answered(now, vram, u > 0.0, self.nvml.computing(i));
+                let load = util.is_some_and(|u| u > 0.0);
+                slot.rest.answered(now, vram, load, self.nvml.computing(i));
             }
             let known = pdh.device_util.get(&luid).copied();
-            if silent {
+            if let Some(since) = self.nvml.silent_since(i) {
                 // Not for a card that Windows has lost as well.
                 let Some(known) = known else { continue };
                 if util.is_some_and(|u| u > known) {
-                    held.push(luid);
+                    held.push((luid, since));
                 }
             }
             pdh.add_nvml(luid, util, procs);
@@ -288,6 +309,22 @@ impl Cards {
     }
 }
 
+/// The NVIDIA cards that NVML may open.
+fn awake(slots: &[Slot]) -> Awake {
+    let mut nvidia: Vec<_> = slots
+        .iter()
+        .filter(|s| s.adapter.nvidia)
+        .map(|s| (s.pci, s.access))
+        .collect();
+    nvidia.sort_by_key(|(pci, _)| *pci);
+    Awake::Only {
+        of: nvidia.len(),
+        cards: (0..nvidia.len())
+            .filter(|&i| nvidia[i].1 == Access::Open)
+            .collect(),
+    }
+}
+
 /// Memory of its own that a card has in use, according to Windows.
 fn vram_in_use(pdh: &PdhGpuSample, a: &Adapter) -> u64 {
     pdh.adapter_vram.get(&a.luid).copied().unwrap_or(0)
@@ -304,6 +341,10 @@ fn enumerate() -> Vec<Slot> {
                 device: pci.and_then(Device::display_adapter),
                 rest: Rest::default(),
                 access: Access::Open,
+                sensors: DeviceThread::new("flanager-gpu-sensors", || {
+                    Box::new(kmt::temperature_and_power)
+                }),
+                sensors_silent: None,
             }
         })
         .collect()
@@ -334,9 +375,12 @@ fn hold(last: Vec<Card>, fresh: Vec<Card>, tier: Tier, now: Instant) -> Vec<Card
         if let Some(i) = new {
             matched[i] = true;
             if !out[i].silent() {
-                let skipped = tier == Tier::Summary || out[i].access != Access::Open;
-                if skipped && out[i].access != Access::Down {
+                let keep = match out[i].sensors_silent {
+                    Some(t) => now.saturating_duration_since(t) < HOLD,
                     // Not asked this time, but there should it go silent.
+                    None => tier == Tier::Summary || out[i].access != Access::Open,
+                };
+                if keep && out[i].access != Access::Down {
                     out[i].temp_c = old.temp_c;
                     out[i].power_watts = old.power_watts;
                 }
@@ -474,6 +518,27 @@ mod tests {
         for tier in [Tier::Summary, Tier::Detail] {
             let down = hold(last.clone(), vec![left_alone(Access::Down)], tier, t);
             assert_eq!(down, [left_alone(Access::Down)]);
+        }
+    }
+
+    #[test]
+    fn sensors_that_hang_leave_the_load_alone() {
+        let t = Instant::now();
+        let hanging = |util| Card {
+            temp_c: None,
+            power_watts: None,
+            sensors_silent: Some(t),
+            ..live("A", 1, 10, util)
+        };
+        let last = vec![live("A", 1, 10, 30.0)];
+        let cards = hold(last, vec![hanging(31.0)], Tier::Detail, t);
+        assert_eq!(
+            (cards[0].util_pct, cards[0].temp_c, cards[0].frozen),
+            (Some(31.0), Some(50.0), None)
+        );
+        for tier in [Tier::Summary, Tier::Detail] {
+            let cards = hold(cards.clone(), vec![hanging(32.0)], tier, t + HOLD);
+            assert_eq!((cards[0].util_pct, cards[0].temp_c), (Some(32.0), None));
         }
     }
 

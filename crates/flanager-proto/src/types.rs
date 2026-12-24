@@ -1,8 +1,9 @@
 //! Data models shared by the collector, the agent and the UI.
 //!
 //! Units: byte sizes are raw bytes (`u64`), rates are bytes per second (`u64`),
-//! host-level percentages are `f32` in `0.0..=100.0`, temperatures are degrees
-//! Celsius. A metric the host cannot provide is `None`, never a fake `0`.
+//! host-level percentages are `f32` in `0.0..=100.0` (except
+//! [`GpuLoad::total_pct`], which adds up to 100 for each card), temperatures
+//! are degrees Celsius. A metric the host cannot provide is `None`, never a fake `0`.
 //!
 //! Per-process CPU percent is per-core, like `top`: a process saturating two
 //! cores reports `200.0`.
@@ -45,7 +46,7 @@ pub struct HostStaticInfo {
     #[serde(skip)]
     pub update: Option<AgentUpdate>,
     /// `address:port` at which other machines may reach this agent. Sent as a
-    /// protocol 2 extension of `Welcome`; empty for agents before 0.3.
+    /// protocol 2 extension of `Welcome`; empty for agents up to 0.2.2.
     #[serde(skip)]
     pub addresses: Vec<String>,
 }

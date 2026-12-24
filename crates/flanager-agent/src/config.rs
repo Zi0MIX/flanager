@@ -177,7 +177,7 @@ impl AgentConfig {
             allow_actions: a.allow_actions,
             full_process_visibility: a.full_process_visibility,
             allow_updates: a.allow_updates,
-            discoverable: a.discoverable && listen.ip().is_unspecified(),
+            discoverable: a.discoverable && flanager_proto::find::serves_all_ipv4(listen),
             docker: DockerEndpoint::from_config(a.docker_endpoint.as_deref()),
             tls: TlsPaths {
                 ca_cert: resolve(&base, &raw.tls.ca_cert),

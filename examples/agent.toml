@@ -24,7 +24,8 @@ full_process_visibility = false
 allow_updates = false
 # Answer viewers of this fleet that look for this host by its ID on the local
 # network (UDP, same port as above). On by default; has no effect when `listen`
-# names a single address.
+# names a single address or, on Windows, an IPv6 one. Agents up to 0.2.2 do not
+# know this setting and refuse to start with it.
 discoverable = true
 # Docker Engine socket. Defaults to /var/run/docker.sock or
 # \\.\pipe\docker_engine (used only when present); "" disables container metrics.

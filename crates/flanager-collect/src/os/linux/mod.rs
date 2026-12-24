@@ -25,25 +25,27 @@ use std::time::{Duration, Instant};
 use crate::CollectorConfig;
 use crate::device::{ANSWER_WAIT, DeviceThread, FIRST_WAIT, HOLD};
 use crate::docker::DockerMonitor;
+use crate::gpu::nvml::Awake;
 use crate::gpu::worker::NvmlMonitor;
-use crate::gpu::{asleep_note, frozen_note, vram_totals};
+use crate::gpu::{asleep_note, silent_note, vram_totals};
 use flanager_proto::types::*;
 
 pub(crate) struct OsProvider {
     docker: Option<DockerMonitor>,
     disks: disks::DiskTracker,
     hwmon: DeviceThread<hwmon::Ask, hwmon::Temperatures>,
-    /// The latest temperatures, and when they were read.
+    /// The latest temperatures, and when that of the CPU and the others were
+    /// read.
     temps: hwmon::Temperatures,
+    cpu_temp_at: Instant,
     temps_at: Instant,
     cpu: cpu::Cpu,
     drm: DeviceThread<gpu::Ask, gpu::Reading>,
-    /// The latest DRM reading and when it was made; `drm_frozen` when that
-    /// was not in this sample.
+    /// The latest DRM reading, and when its cards and its detail were made.
     gpus: gpu::Reading,
     gpus_at: Instant,
-    drm_frozen: bool,
-    /// The number of cards changed (the first answer came late).
+    gpu_detail_at: Instant,
+    /// Cards came or went.
     drm_changed: bool,
     nvml: NvmlMonitor,
     /// `nvml.generation()` the `nvml_*` fields below were built for.
@@ -60,7 +62,7 @@ pub(crate) struct OsProvider {
 
 impl OsProvider {
     pub fn new(cfg: &CollectorConfig) -> Self {
-        let nvml = NvmlMonitor::start();
+        let nvml = NvmlMonitor::start(&nvidia_awake(Path::new(PCI)));
         let nvml_pm = nvml_runtime_pm(&nvml);
         let now = Instant::now();
         let mut provider = Self {
@@ -68,12 +70,13 @@ impl OsProvider {
             disks: disks::DiskTracker::default(),
             hwmon: DeviceThread::new("flanager-hwmon", hwmon::open),
             temps: Default::default(),
+            cpu_temp_at: now,
             temps_at: now,
             cpu: cpu::Cpu::default(),
             drm: DeviceThread::new("flanager-drm", gpu::open),
             gpus: Default::default(),
             gpus_at: now,
-            drm_frozen: false,
+            gpu_detail_at: now,
             drm_changed: false,
             nvml_util: vec![None; nvml_pm.len()],
             nvml_vram: vec![None; nvml_pm.len()],
@@ -88,73 +91,79 @@ impl OsProvider {
         provider
     }
 
-    /// Bring `gpus` up to date. Without an answer the last readings stay for
-    /// [`HOLD`]; then the cards remain without readings.
-    fn read_drm(&mut self, ask: gpu::Ask, wait: Duration) {
-        match self.drm.ask(ask, wait) {
-            Some(new) => {
-                self.drm_changed |= self.gpus.cards.len() != new.cards.len();
-                self.gpus.cards = new.cards;
-                self.gpus.detail = new.detail.or(self.gpus.detail.take());
-                self.gpus_at = Instant::now();
-                self.drm_frozen = false;
-            }
-            None => {
-                self.drm_frozen = true;
-                if self.gpus_at.elapsed() >= HOLD {
-                    for c in &mut self.gpus.cards {
-                        c.util_pct = None;
-                        c.vram.0 = None;
-                    }
-                    if let Some(d) = &mut self.gpus.detail {
-                        for g in &mut d.gpus {
-                            *g = GpuStats {
-                                name: std::mem::take(&mut g.name),
-                                ..Default::default()
-                            };
-                        }
-                        d.processes.clear();
-                        d.notes.clear();
-                    }
-                }
+    /// Bring `gpus` up to date and return whether there was an answer.
+    /// Without one the last readings stay for [`HOLD`]; then the cards remain
+    /// without readings.
+    fn read_drm(&mut self, ask: gpu::Ask, wait: Duration) -> bool {
+        let answer = self.drm.ask(ask, wait);
+        let answered = answer.is_some();
+        if let Some(new) = answer {
+            let ids = |r: &gpu::Reading| -> Vec<String> {
+                r.cards.iter().map(|c| c.id.clone()).collect()
+            };
+            self.drm_changed |= ids(&self.gpus) != ids(&new);
+            self.gpus.cards = new.cards;
+            self.gpus_at = Instant::now();
+            if new.detail.is_some() {
+                self.gpus.detail = new.detail;
+                self.gpu_detail_at = self.gpus_at;
             }
         }
+        if self.gpus_at.elapsed() >= HOLD {
+            for c in &mut self.gpus.cards {
+                c.util_pct = None;
+                c.vram.0 = None;
+            }
+        }
+        if self.gpu_detail_at.elapsed() >= HOLD {
+            self.gpus.detail = None;
+        }
+        answered
     }
 
-    /// Bring `temps` up to date, or keep the last ones for [`HOLD`].
-    fn read_temps(&mut self, ask: hwmon::Ask, wait: Duration) {
+    /// Bring `temps` up to date, or keep the last ones for [`HOLD`]. Returns
+    /// whether there was an answer.
+    fn read_temps(&mut self, ask: hwmon::Ask, wait: Duration) -> bool {
         let all = matches!(ask, hwmon::Ask::All(_));
-        match self.hwmon.ask(ask, wait) {
-            Some(new) if all => {
+        let answer = self.hwmon.ask(ask, wait);
+        let answered = answer.is_some();
+        if let Some(new) = answer {
+            self.cpu_temp_at = Instant::now();
+            self.temps.cpu = new.cpu;
+            if all {
+                self.temps_at = self.cpu_temp_at;
                 self.temps = new;
-                self.temps_at = Instant::now();
             }
-            Some(new) => {
-                self.temps.cpu = new.cpu;
-                self.temps_at = Instant::now();
-            }
-            None if self.temps_at.elapsed() >= HOLD => self.temps = Default::default(),
-            None => {}
         }
+        if self.cpu_temp_at.elapsed() >= HOLD {
+            self.temps.cpu = None;
+        }
+        if self.temps_at.elapsed() >= HOLD {
+            self.temps.sensors.clear();
+            self.temps.drives.clear();
+        }
+        answered
+    }
+
+    /// Whether NVML reads this DRM card.
+    fn in_nvml(&self, card: &gpu::CardSummary) -> bool {
+        card.is_nvidia
+            && self.nvml.devices().iter().any(|d| {
+                let address = d.bus_id.as_deref().and_then(pci_address);
+                address.is_none_or(|a| a == card.id)
+            })
     }
 
     /// The DRM cards that NVML does not cover.
     fn drm_cards(&self) -> impl Iterator<Item = &gpu::CardSummary> {
-        let nvml = self.nvml_present();
-        self.gpus
-            .cards
-            .iter()
-            .filter(move |c| !(nvml && c.is_nvidia))
-    }
-
-    fn nvml_present(&self) -> bool {
-        !self.nvml.devices().is_empty()
+        self.gpus.cards.iter().filter(|c| !self.in_nvml(c))
     }
 
     /// Follow an NVIDIA driver that changes while the agent runs. Returns
     /// whether the GPU list was rebuilt.
     pub fn refresh_gpus(&mut self) -> bool {
-        self.nvml.tick(Instant::now(), false, true);
+        let awake = nvidia_awake(Path::new(PCI));
+        self.nvml.tick(Instant::now(), false, &awake);
         let drm_changed = std::mem::take(&mut self.drm_changed);
         if self.nvml.generation() == self.nvml_generation {
             return drm_changed;
@@ -185,7 +194,13 @@ impl OsProvider {
         false
     }
 
-    pub fn summary(&mut self, s: &mut HostSummary, _elapsed: Option<f64>, procs_fresh: bool) {
+    pub fn summary(
+        &mut self,
+        s: &mut HostSummary,
+        _elapsed: Option<f64>,
+        procs_fresh: bool,
+        _detail_follows: bool,
+    ) {
         let (rd, wr) = self.disks.sample();
         s.disk_read_bps = rd;
         s.disk_write_bps = wr;
@@ -231,7 +246,15 @@ impl OsProvider {
             .filter(|dev| self.disks.recently_active(dev, Duration::from_secs(60)))
             .cloned()
             .collect();
-        self.read_temps(hwmon::Ask::All(spinning), ANSWER_WAIT);
+        if !self.read_temps(hwmon::Ask::All(spinning), ANSWER_WAIT) {
+            let showing = if self.temps_at.elapsed() < HOLD {
+                "showing the last temperatures"
+            } else {
+                "temperatures are missing"
+            };
+            d.notes
+                .push(format!("A temperature sensor is not answering; {showing}."));
+        }
         let drive_temps = &self.temps.drives;
         d.disks = self
             .disks
@@ -270,7 +293,7 @@ impl OsProvider {
 
         // GPUs: NVIDIA devices from NVML, the rest from DRM sysfs with
         // per-process attribution from fdinfo.
-        if self.nvml_present() {
+        if !self.nvml.devices().is_empty() {
             // Every PID in the process table is a real process in this PID
             // namespace (containers included), so load NVML pins on one of
             // them is attributed; the rest (other namespaces, VMs) is not.
@@ -282,11 +305,11 @@ impl OsProvider {
                 .map(|pm| !power::poll_allowed(pm, now, true))
                 .collect();
             let nv = self.nvml.sample(&|pid| pids.contains(&pid), &asleep);
-            for (is_asleep, dev) in asleep.iter().zip(self.nvml.devices()) {
-                if *is_asleep {
+            for (i, dev) in self.nvml.devices().iter().enumerate() {
+                if asleep[i] {
                     d.notes.push(asleep_note(&dev.name));
-                } else if self.nvml.frozen() {
-                    d.notes.push(frozen_note(&dev.name));
+                } else if let Some(since) = self.nvml.silent_since(i) {
+                    d.notes.push(silent_note(&dev.name, since));
                 }
             }
             for p in d.processes.iter_mut() {
@@ -297,13 +320,18 @@ impl OsProvider {
             d.gpus.extend(nv.devices);
         }
         if self.drm_cards().next().is_some() {
-            self.read_drm(
-                gpu::Ask::Detail {
-                    rows: d.processes.iter().map(identity).collect(),
-                    nvml_present: self.nvml_present(),
-                },
-                ANSWER_WAIT,
-            );
+            let in_nvml = |c: &&gpu::CardSummary| self.in_nvml(c);
+            let ask = gpu::Ask::Detail {
+                rows: d.processes.iter().map(identity).collect(),
+                in_nvml: self
+                    .gpus
+                    .cards
+                    .iter()
+                    .filter(in_nvml)
+                    .map(|c| c.id.clone())
+                    .collect(),
+            };
+            let answered = self.read_drm(ask, ANSWER_WAIT);
             if let Some(drm) = &self.gpus.detail {
                 for p in d.processes.iter_mut() {
                     if let Some((util, vram)) = drm.processes.get(&p.pid) {
@@ -311,11 +339,24 @@ impl OsProvider {
                     }
                 }
                 d.notes.extend(drm.notes.iter().cloned());
-                if self.drm_frozen {
-                    d.notes
-                        .extend(drm.gpus.iter().map(|g| frozen_note(&g.name)));
-                }
                 d.gpus.extend(drm.gpus.iter().cloned());
+            } else {
+                d.gpus.extend(self.drm_cards().map(|c| GpuStats {
+                    name: c.name.clone(),
+                    util_pct: c.util_pct,
+                    vram_used_bytes: c.vram.0,
+                    vram_total_bytes: c.vram.1,
+                    ..Default::default()
+                }));
+            }
+            if !answered {
+                // Without a recent detail, the summary's readings are shown.
+                let since = match self.gpus.detail {
+                    Some(_) => self.gpu_detail_at,
+                    None => self.gpus_at,
+                };
+                d.notes
+                    .extend(self.drm_cards().map(|c| silent_note(&c.name, since)));
             }
         }
         if d.gpus.iter().any(|g| g.util_pct.is_some()) {
@@ -390,19 +431,52 @@ fn identity(p: &ProcessRow) -> ProcessRow {
     }
 }
 
+const PCI: &str = "/sys/bus/pci";
+
+/// The cards run by the NVIDIA driver that are not suspended. Reads nothing
+/// that would wake one.
+fn nvidia_awake(pci: &Path) -> Awake {
+    let mut cards: Vec<_> = std::fs::read_dir(pci.join("drivers/nvidia"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| pci_address(&e.file_name().to_string_lossy()).is_some())
+        .map(|e| e.path())
+        .collect();
+    if cards.is_empty() {
+        // WSL has no PCI devices, and its cards never sleep.
+        return Awake::All;
+    }
+    cards.sort();
+    let awake = |dev: &Path| !power::RuntimePm::probe(dev).is_some_and(|pm| pm.asleep());
+    Awake::Only {
+        of: cards.len(),
+        cards: (0..cards.len()).filter(|&i| awake(&cards[i])).collect(),
+    }
+}
+
 fn nvml_runtime_pm(nvml: &NvmlMonitor) -> Vec<Option<power::RuntimePm>> {
     nvml.devices()
         .iter()
-        .map(|d| power::RuntimePm::probe(&pci_sysfs_dir(d.bus_id.as_deref()?)?))
+        .map(|d| {
+            let address = pci_address(d.bus_id.as_deref()?)?;
+            power::RuntimePm::probe(&Path::new(PCI).join("devices").join(address))
+        })
         .collect()
 }
 
-/// sysfs directory of a PCI device from an NVML bus id
-/// (`00000000:01:00.0` -> `/sys/bus/pci/devices/0000:01:00.0`).
-fn pci_sysfs_dir(bus_id: &str) -> Option<std::path::PathBuf> {
-    let id = bus_id.trim().to_ascii_lowercase();
+/// A PCI address as sysfs writes it, from there or from NVML
+/// (`00000000:01:00.0` -> `0000:01:00.0`).
+fn pci_address(id: &str) -> Option<String> {
+    let id = id.trim().to_ascii_lowercase();
     let short = id.get(id.len().checked_sub(12)?..)?;
-    Some(Path::new("/sys/bus/pci/devices").join(short))
+    let shape = |(i, b): (usize, u8)| match i {
+        4 | 7 => b == b':',
+        10 => b == b'.',
+        _ => b.is_ascii_hexdigit(),
+    };
+    let ok = short.bytes().enumerate().all(shape);
+    ok.then(|| short.to_owned())
 }
 
 /// Read a sysfs/procfs file and trim it.
@@ -490,16 +564,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nvml_bus_id_to_sysfs() {
-        assert_eq!(
-            pci_sysfs_dir("00000000:01:00.0").unwrap(),
-            Path::new("/sys/bus/pci/devices/0000:01:00.0")
-        );
-        assert_eq!(
-            pci_sysfs_dir("00000000:C1:00.0").unwrap(),
-            Path::new("/sys/bus/pci/devices/0000:c1:00.0")
-        );
-        assert!(pci_sysfs_dir("bad").is_none());
+    fn pci_addresses_from_nvml_and_sysfs() {
+        let short = |id| pci_address(id).unwrap();
+        assert_eq!(short("00000000:C1:00.0"), "0000:c1:00.0");
+        assert_eq!(short("0000:01:00.0"), "0000:01:00.0");
+        assert_eq!(pci_address("bad"), None);
+        assert_eq!(pci_address("uevent_or_module"), None);
+    }
+
+    #[test]
+    fn sleeping_nvidia_cards_are_not_opened() {
+        let pci = std::env::temp_dir().join(format!("flanager-pci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pci);
+        assert_eq!(nvidia_awake(&pci), Awake::All, "no such driver");
+        for (card, status) in [
+            ("0000:01:00.0", "suspended"),
+            ("0000:41:00.0", "active"),
+            ("module", "active"),
+        ] {
+            let power = pci.join("drivers/nvidia").join(card).join("power");
+            std::fs::create_dir_all(&power).unwrap();
+            std::fs::write(power.join("control"), "auto\n").unwrap();
+            std::fs::write(power.join("runtime_status"), status).unwrap();
+        }
+        let cards = vec![1];
+        assert_eq!(nvidia_awake(&pci), Awake::Only { of: 2, cards });
+        let _ = std::fs::remove_dir_all(&pci);
     }
 
     #[test]

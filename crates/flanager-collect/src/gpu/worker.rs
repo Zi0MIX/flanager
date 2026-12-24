@@ -15,7 +15,8 @@
 //!
 //! The worker is also replaced when the installed driver changes, and one is
 //! started when a driver appears later than the agent. Without a driver no
-//! worker runs.
+//! worker runs. NVML wakes the cards it opens, so the worker is told which
+//! ones are awake and is replaced when another one wakes up.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::nvml::{self, DeviceInfo, Nvml, NvmlSample, Quick, RawDevice};
+use super::nvml::{self, Awake, DeviceInfo, Nvml, NvmlSample, Quick, RawDevice};
 use crate::device::{ANSWER_WAIT, FIRST_WAIT, HOLD, helpers_enabled};
 
 /// The hidden subcommand the program must route to [`serve`].
@@ -49,6 +50,8 @@ const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
+    /// First line, not answered: load NVML and open these cards.
+    Open(Awake),
     /// Cheap background reading of these devices.
     Quick(Vec<usize>),
     /// Full reading of every device not marked asleep.
@@ -69,14 +72,22 @@ enum Reply {
 /// happens when it dies.
 pub fn serve() -> Result<(), String> {
     quiet_crashes();
-    let mut nvml = match Nvml::load() {
-        Ok(n) => n,
-        Err(why) => return send(&Reply::Unavailable(why)),
-    };
-    send(&Reply::Ready(nvml.devices()))?;
+    let mut nvml = None;
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
-        let reply = match serde_json::from_str(&line).map_err(|e| e.to_string())? {
+        let request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        let Some(nvml) = &mut nvml else {
+            let Request::Open(awake) = request else {
+                return Err("NVML is not loaded yet".into());
+            };
+            match Nvml::load(&awake) {
+                Ok(n) => send(&Reply::Ready(nvml.insert(n).devices()))?,
+                Err(why) => return send(&Reply::Unavailable(why)),
+            }
+            continue;
+        };
+        let reply = match request {
+            Request::Open(_) => return Err("NVML is already loaded".into()),
             Request::Quick(devices) => nvml.quick(&devices).map(Reply::Quick),
             Request::Sample { asleep } => nvml.sample(&asleep).map(Reply::Sample),
         };
@@ -218,15 +229,19 @@ pub struct NvmlMonitor {
     answer_wait: Duration,
     state: State,
     devices: Vec<DeviceInfo>,
-    /// Parallel to `devices`.
+    /// Parallel to `devices`, like the next two.
     last: Vec<RawDevice>,
+    /// Since when a device has not answered although the others do.
+    silent: Vec<Option<Instant>>,
+    /// Devices read since the last [`Self::take_fresh`].
+    fresh: Vec<bool>,
+    /// The cards the current worker was allowed to open.
+    opened: Awake,
     /// Since when `last` is all there is: the worker stopped then.
     lost: Option<Instant>,
-    /// The request that is still unanswered: when it was sent, and the
-    /// devices of a `Quick` one.
+    /// The request that is still unanswered: when it was sent, and for which
+    /// devices.
     asked: Option<(Instant, Vec<usize>)>,
-    /// How many requests have been answered.
-    answers: u64,
     generation: u64,
     driver: Option<String>,
     next_check: Option<Instant>,
@@ -236,9 +251,9 @@ pub struct NvmlMonitor {
 impl NvmlMonitor {
     /// Start reading if there is a driver, waiting briefly for the devices.
     #[cfg_attr(windows, allow(dead_code))]
-    pub fn start() -> Self {
+    pub fn start(awake: &Awake) -> Self {
         let mut m = Self::new(own_command, installed_driver);
-        m.wait_ready(FIRST_WAIT);
+        m.wait_ready(FIRST_WAIT, awake);
         m
     }
 
@@ -259,9 +274,11 @@ impl NvmlMonitor {
             state: State::Off,
             devices: Vec::new(),
             last: Vec::new(),
+            silent: Vec::new(),
+            fresh: Vec::new(),
+            opened: Awake::All,
             lost: None,
             asked: None,
-            answers: 0,
             generation: 0,
             driver: None,
             next_check: None,
@@ -269,12 +286,12 @@ impl NvmlMonitor {
         }
     }
 
-    fn wait_ready(&mut self, limit: Duration) {
+    fn wait_ready(&mut self, limit: Duration, awake: &Awake) {
         let deadline = Instant::now() + limit;
-        self.tick(Instant::now(), false, true);
+        self.tick(Instant::now(), false, awake);
         while matches!(self.state, State::Starting(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
-            self.tick(Instant::now(), false, true);
+            self.tick(Instant::now(), false, awake);
         }
     }
 
@@ -288,22 +305,14 @@ impl NvmlMonitor {
         self.generation
     }
 
-    /// The driver is not answering; readings are the last ones it gave.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn frozen(&self) -> bool {
-        self.lost.is_some() || self.asked.is_some()
-    }
-
     /// Call once per sample. Notices a stopped worker and a changed driver
     /// and starts the next worker when it is due; never waits for NVML.
-    /// `restart` asks for a fresh worker (the adapters have changed). Unless
-    /// `wanted`, no worker runs, so that nothing holds on to the devices.
-    pub fn tick(&mut self, now: Instant, restart: bool, wanted: bool) {
+    /// `restart` asks for a fresh worker (the adapters have changed). With no
+    /// card `awake`, no worker runs, so that nothing holds on to the devices.
+    pub fn tick(&mut self, now: Instant, restart: bool, awake: &Awake) {
         if self.lost.is_some_and(|t| now >= t + HOLD) {
             self.lost = None;
-            self.devices.clear();
-            self.last.clear();
-            self.generation += 1;
+            self.set_devices(Vec::new());
         }
         if restart || self.next_check.is_none_or(|t| now >= t) {
             self.next_check = Some(now + DRIVER_CHECK);
@@ -320,14 +329,22 @@ impl NvmlMonitor {
                 self.retry = RETRY_MIN;
             }
         }
-        if !wanted && matches!(self.state, State::Ready(_)) && self.asked.is_none() {
+        let running = matches!(self.state, State::Starting(_) | State::Ready(_));
+        if running && !awake.any() && self.asked.is_none() {
             // What it last said will be out of date when it is needed again.
             self.last = self.devices.iter().map(RawDevice::unread).collect();
             self.state = State::Waiting(now);
+        } else if running && !self.opened.covers(awake) {
+            self.replace(State::Waiting(now), now);
         }
-        if wanted && matches!(self.state, State::Waiting(at) if now >= at) {
+        if awake.any() && matches!(self.state, State::Waiting(at) if now >= at) {
             match Worker::spawn((self.command)()) {
-                Ok(w) => self.state = State::Starting(w),
+                Ok(mut w) => {
+                    self.opened = awake.clone();
+                    // A worker that is already gone is noticed below.
+                    let _ = w.send(&Request::Open(awake.clone()));
+                    self.state = State::Starting(w);
+                }
                 Err(e) => return self.fail(&format!("cannot start: {e}")),
             }
         }
@@ -360,9 +377,7 @@ impl NvmlMonitor {
         // The same cards again: their last readings stay until the first new
         // ones, and callers need not rebuild anything.
         if devices != self.devices {
-            self.last = devices.iter().map(RawDevice::unread).collect();
-            self.devices = devices;
-            self.generation += 1;
+            self.set_devices(devices);
         }
         self.lost = None;
         self.state = match std::mem::replace(&mut self.state, State::Off) {
@@ -371,11 +386,19 @@ impl NvmlMonitor {
         };
     }
 
+    fn set_devices(&mut self, devices: Vec<DeviceInfo>) {
+        self.last = devices.iter().map(RawDevice::unread).collect();
+        self.silent = vec![None; devices.len()];
+        self.fresh = vec![false; devices.len()];
+        self.devices = devices;
+        self.generation += 1;
+    }
+
     /// Utilization and memory of the listed devices, in the same order.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn quick(&mut self, devices: &[usize]) -> Vec<Quick> {
         if !devices.is_empty() {
-            self.ask(&Request::Quick(devices.to_vec()), devices);
+            self.ask(&Request::Quick(devices.to_vec()), devices.to_vec());
         }
         devices
             .iter()
@@ -394,29 +417,31 @@ impl NvmlMonitor {
     /// [`nvml::attribute`] for `is_host_pid`.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn sample(&mut self, is_host_pid: &dyn Fn(u32) -> bool, asleep: &[bool]) -> NvmlSample {
-        self.ask(
-            &Request::Sample {
-                asleep: asleep.to_vec(),
-            },
-            &[],
-        );
-        nvml::attribute(self.last.clone(), is_host_pid)
+        self.refresh(true, asleep);
+        let mut raw = self.last.clone();
+        for (d, _) in raw.iter_mut().zip(asleep).filter(|(_, asleep)| **asleep) {
+            d.idle();
+        }
+        nvml::attribute(raw, is_host_pid)
     }
 
     /// Read the devices not marked in `asleep`, with their processes if
     /// `full`, for [`Self::load`].
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn refresh(&mut self, full: bool, asleep: &[bool]) {
-        let awake: Vec<usize> = (0..self.devices.len()).filter(|&i| !asleep[i]).collect();
+        let awake: Vec<usize> = (0..self.devices.len())
+            .filter(|&i| !asleep.get(i).copied().unwrap_or(false))
+            .collect();
         if awake.is_empty() {
             return;
         }
-        if full {
-            let asleep = asleep.to_vec();
-            self.ask(&Request::Sample { asleep }, &[]);
+        let request = if full {
+            Request::Sample {
+                asleep: asleep.to_vec(),
+            }
         } else {
-            self.ask(&Request::Quick(awake.clone()), &awake);
-        }
+            Request::Quick(awake.clone())
+        };
+        self.ask(&request, awake);
     }
 
     /// The last known load of a device and of its processes.
@@ -435,27 +460,38 @@ impl NvmlMonitor {
         self.last.get(device).is_some_and(|d| d.compute)
     }
 
-    /// Goes up with every answer from the worker.
+    /// Which devices have been read since the last call.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn answers(&self) -> u64 {
-        self.answers
+    pub fn take_fresh(&mut self) -> Vec<bool> {
+        let none = vec![false; self.devices.len()];
+        std::mem::replace(&mut self.fresh, none)
     }
 
-    /// Whether there is a driver to load NVML from.
+    /// A worker is loading NVML; its first readings are on their way.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn available(&self) -> bool {
-        !matches!(self.state, State::Off)
+    pub fn starting(&self) -> bool {
+        matches!(self.state, State::Starting(_))
     }
 
-    /// Since when the worker has not answered.
+    /// A worker is running and answers for [`Self::devices`].
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn silent_since(&self) -> Option<Instant> {
-        self.lost.or(self.asked.as_ref().map(|(at, _)| *at))
+    pub fn ready(&self) -> bool {
+        matches!(self.state, State::Ready(_))
+    }
+
+    /// Since when a device has not answered. Its readings are the last ones
+    /// it gave, for up to [`HOLD`].
+    pub fn silent_since(&self, device: usize) -> Option<Instant> {
+        self.lost.or(self.asked.as_ref().map(|(at, _)| *at)).or(self
+            .silent
+            .get(device)
+            .copied()
+            .flatten())
     }
 
     /// Bring `last` up to date if the worker answers in time. If not, the
     /// answer is taken in by a later [`Self::tick`].
-    fn ask(&mut self, request: &Request, quick: &[usize]) {
+    fn ask(&mut self, request: &Request, devices: Vec<usize>) {
         let State::Ready(w) = &mut self.state else {
             return;
         };
@@ -465,7 +501,7 @@ impl NvmlMonitor {
         if w.send(request).is_none() {
             return self.fail("it stopped");
         }
-        self.asked = Some((Instant::now(), quick.to_vec()));
+        self.asked = Some((Instant::now(), devices));
         match w.replies.recv_timeout(self.answer_wait) {
             Ok(reply) => self.absorb(reply),
             Err(RecvTimeoutError::Timeout) => {}
@@ -474,21 +510,42 @@ impl NvmlMonitor {
     }
 
     fn absorb(&mut self, reply: Reply) {
-        self.answers += 1;
         match (reply, self.asked.take()) {
             (Reply::Quick(v), Some((_, asked))) if v.len() == asked.len() => {
                 for (i, q) in asked.into_iter().zip(v) {
-                    if let Some(d) = self.last.get_mut(i) {
-                        d.compute = q.compute;
-                        d.stats.util_pct = q.util_pct;
-                        d.stats.vram_used_bytes = q.memory.map(|m| m.0);
-                        d.stats.vram_total_bytes = q.memory.map(|m| m.1);
+                    if let Some(old) = self.last.get(i) {
+                        let new = old.with_quick(q);
+                        self.take_in(i, new);
                     }
                 }
             }
-            (Reply::Sample(raw), Some(_)) if raw.len() == self.devices.len() => self.last = raw,
+            (Reply::Sample(raw), Some((_, asked))) if raw.len() == self.devices.len() => {
+                for (i, new) in raw.into_iter().enumerate() {
+                    if asked.contains(&i) {
+                        self.take_in(i, new);
+                    } else {
+                        self.last[i] = new;
+                        self.silent[i] = None;
+                    }
+                }
+            }
             _ => self.fail("unexpected answer"),
         }
+    }
+
+    /// The answer about one device. When there is nothing in it but there
+    /// was before, the device has gone silent and keeps its last readings.
+    fn take_in(&mut self, i: usize, new: RawDevice) {
+        self.fresh[i] = true;
+        if !new.is_silent() {
+            self.silent[i] = None;
+        } else if !self.last[i].is_silent() {
+            let since = *self.silent[i].get_or_insert_with(Instant::now);
+            if since.elapsed() < HOLD {
+                return;
+            }
+        }
+        self.last[i] = new;
     }
 
     /// End the current worker, if any, and schedule the next one.
@@ -534,6 +591,10 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     const ROLE: &str = "FLANAGER_TEST_GPU_WORKER";
+    const NOBODY: Awake = Awake::Only {
+        of: 1,
+        cards: Vec::new(),
+    };
 
     /// Not a test by itself: the other tests run this binary again with only
     /// this function and a role, as a stand-in for the worker. The test
@@ -544,6 +605,7 @@ mod tests {
             return;
         };
         quiet_crashes();
+        let mut samples = 0;
         if role == "unavailable" {
             return send(&Reply::Unavailable("no driver".into())).unwrap();
         }
@@ -554,6 +616,7 @@ mod tests {
         .unwrap();
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match serde_json::from_str(&line).unwrap() {
+                Request::Open(_) => {}
                 Request::Quick(d) => send(&quick_reply(d.len())).unwrap(),
                 // A driver that takes its time, or never answers.
                 Request::Sample { .. } if role == "slow" => {
@@ -564,10 +627,15 @@ mod tests {
                     std::thread::park();
                 },
                 // What nvml.dll did when the driver was replaced under it.
-                Request::Sample { .. } if role == "crash" => unsafe {
-                    std::ptr::null_mut::<u8>().write_volatile(1)
-                },
-                Request::Sample { .. } => send(&Reply::Sample(vec![reading(50.0)])).unwrap(),
+                Request::Sample { .. } if role == "crash" => std::process::abort(),
+                // One of several cards that fell off the bus.
+                Request::Sample { .. } if role == "gone" && samples > 0 => {
+                    send(&Reply::Sample(vec![RawDevice::default()])).unwrap()
+                }
+                Request::Sample { .. } => {
+                    samples += 1;
+                    send(&Reply::Sample(vec![reading(50.0)])).unwrap()
+                }
             }
         }
     }
@@ -596,8 +664,12 @@ mod tests {
 
     fn monitor(command: fn() -> Command) -> NvmlMonitor {
         let mut m = NvmlMonitor::new(command, || Some("driver".into()));
-        m.wait_ready(START_TIMEOUT);
+        m.wait_ready(START_TIMEOUT, &Awake::All);
         m
+    }
+
+    fn frozen(m: &NvmlMonitor) -> bool {
+        m.silent_since(0).is_some()
     }
 
     fn retry_at(m: &NvmlMonitor) -> Instant {
@@ -609,11 +681,11 @@ mod tests {
 
     /// Tick with a clock moved to `now` until the worker has answered.
     fn settle(m: &mut NvmlMonitor, now: Instant) {
-        m.tick(now, false, true);
+        m.tick(now, false, &Awake::All);
         let deadline = Instant::now() + START_TIMEOUT;
         while matches!(m.state, State::Starting(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            m.tick(now, false, true);
+            m.tick(now, false, &Awake::All);
         }
     }
 
@@ -626,20 +698,20 @@ mod tests {
         let mut m = monitor(|| fake("crash"));
         assert_eq!(m.devices()[0].name, "Test GPU");
         assert_eq!(m.quick(&[0])[0].util_pct, Some(42.0));
-        assert!(!m.frozen());
+        assert!(!frozen(&m));
         let generation = m.generation();
 
         // The sample that hits the crash already has the last readings.
         assert_eq!(util(&mut m), Some(42.0));
-        assert!(m.frozen());
+        assert!(frozen(&m));
         assert_eq!(m.quick(&[0])[0].memory, Some((1, 2)));
 
         let at = retry_at(&m);
-        m.tick(at - Duration::from_millis(1), false, true);
+        m.tick(at - Duration::from_millis(1), false, &Awake::All);
         assert!(matches!(m.state, State::Waiting(_)), "restarted too early");
         assert_eq!(util(&mut m), Some(42.0));
         settle(&mut m, at);
-        assert!(matches!(m.state, State::Ready(_)) && !m.frozen());
+        assert!(matches!(m.state, State::Ready(_)) && !frozen(&m));
         assert_eq!(m.generation(), generation, "the same card came back");
         assert_eq!(m.quick(&[0])[0].memory, Some((1, 2)));
     }
@@ -651,12 +723,12 @@ mod tests {
         let generation = m.generation();
         m.driver_id = || None;
         let now = Instant::now() + DRIVER_CHECK;
-        m.tick(now, false, true);
+        m.tick(now, false, &Awake::All);
         assert!(matches!(m.state, State::Off));
-        m.tick(now + HOLD - Duration::from_millis(1), false, true);
+        m.tick(now + HOLD - Duration::from_millis(1), false, &Awake::All);
         assert_eq!(util(&mut m), Some(50.0));
-        m.tick(now + HOLD, false, true);
-        assert!(m.devices().is_empty() && !m.frozen());
+        m.tick(now + HOLD, false, &Awake::All);
+        assert!(m.devices().is_empty() && !frozen(&m));
         assert_ne!(m.generation(), generation);
         assert_eq!(util(&mut m), None);
     }
@@ -667,13 +739,13 @@ mod tests {
         m.quick(&[0]);
         let t = Instant::now();
         assert_eq!(util(&mut m), Some(42.0));
-        assert!(m.frozen());
+        assert!(frozen(&m));
         // Asking again meanwhile neither waits nor queues up requests.
         assert_eq!(util(&mut m), Some(42.0));
         assert!(t.elapsed() < ANSWER_WAIT * 2, "{:?}", t.elapsed());
-        while m.frozen() && t.elapsed() < START_TIMEOUT {
+        while frozen(&m) && t.elapsed() < START_TIMEOUT {
             std::thread::sleep(Duration::from_millis(20));
-            m.tick(Instant::now(), false, true);
+            m.tick(Instant::now(), false, &Awake::All);
         }
         assert!(matches!(m.state, State::Ready(_)));
         assert_eq!(m.last[0].stats.util_pct, Some(7.0));
@@ -686,7 +758,7 @@ mod tests {
         assert_eq!(util(&mut m), Some(42.0));
         let past = Instant::now().checked_sub(REPLY_TIMEOUT + ANSWER_WAIT);
         m.asked = Some((past.expect("the machine just booted"), Vec::new()));
-        m.tick(Instant::now(), false, true);
+        m.tick(Instant::now(), false, &Awake::All);
         retry_at(&m);
         assert_eq!(util(&mut m), Some(42.0));
     }
@@ -700,37 +772,78 @@ mod tests {
         assert_eq!((m.load(0).0, m.computing(0)), (Some(42.0), true));
         m.refresh(true, &[false]);
         assert_eq!((m.load(0).0, m.computing(0)), (Some(50.0), false));
-        assert_eq!(m.silent_since(), None);
+        assert_eq!(m.silent_since(0), None);
         // Another look after the adapters changed.
-        m.tick(Instant::now(), true, true);
-        assert!(m.silent_since().is_some());
+        m.tick(Instant::now(), true, &Awake::All);
+        assert!(m.silent_since(0).is_some());
         assert_eq!(m.load(0).0, Some(50.0));
         settle(&mut m, Instant::now());
-        assert_eq!(m.silent_since(), None);
+        assert_eq!(m.silent_since(0), None);
     }
 
     #[test]
     fn no_worker_runs_unless_wanted() {
         let mut m = NvmlMonitor::new(|| fake("ok"), || Some("driver".into()));
         let now = Instant::now();
-        m.tick(now, false, false);
-        assert!(m.available() && matches!(m.state, State::Waiting(_)));
+        m.tick(now, false, &NOBODY);
+        assert!(matches!(m.state, State::Waiting(_)));
         settle(&mut m, now);
         m.refresh(true, &[false]);
-        assert_eq!((m.load(0).0, m.answers()), (Some(50.0), 1));
+        assert_eq!(m.load(0).0, Some(50.0));
+        assert_eq!(m.take_fresh(), [true]);
         let generation = m.generation();
 
-        m.tick(now, false, false);
+        m.tick(now, false, &NOBODY);
         assert!(matches!(m.state, State::Waiting(_)));
-        assert_eq!(m.silent_since(), None, "ended on purpose");
+        assert_eq!(m.silent_since(0), None, "ended on purpose");
         m.refresh(true, &[false]);
-        assert_eq!((m.load(0).0, m.answers()), (None, 1));
+        assert_eq!(m.load(0).0, None);
+        assert_eq!(m.take_fresh(), [false]);
 
         settle(&mut m, now);
         assert_eq!(m.load(0).0, None, "nothing old passes for new");
         m.refresh(false, &[false]);
         assert_eq!(m.load(0).0, Some(42.0));
         assert_eq!(m.generation(), generation);
+    }
+
+    #[test]
+    fn a_card_that_wakes_up_gets_a_worker_that_may_open_it() {
+        let awake = |cards: &[usize]| Awake::Only {
+            of: 2,
+            cards: cards.to_vec(),
+        };
+        let mut m = NvmlMonitor::new(|| fake("ok"), || Some("driver".into()));
+        m.wait_ready(START_TIMEOUT, &awake(&[0]));
+        assert!(m.ready());
+        assert_eq!(util(&mut m), Some(50.0));
+        let now = Instant::now();
+        m.tick(now, false, &awake(&[0, 1]));
+        assert!(m.starting());
+        assert_eq!(m.load(0).0, Some(50.0), "the first card keeps its readings");
+        m.wait_ready(START_TIMEOUT, &awake(&[0, 1]));
+        // Falling asleep again needs no new one.
+        m.tick(now, false, &awake(&[1]));
+        assert!(m.ready());
+        // Nor does one go on loading for nobody.
+        m.tick(now, true, &awake(&[1]));
+        assert!(m.starting());
+        m.tick(now, false, &awake(&[]));
+        assert!(!m.starting() && !m.ready());
+    }
+
+    #[test]
+    fn a_silent_device_keeps_its_readings_for_a_while() {
+        let mut m = monitor(|| fake("gone"));
+        assert_eq!(util(&mut m), Some(50.0));
+        assert!(!frozen(&m));
+        assert_eq!(util(&mut m), Some(50.0));
+        assert!(frozen(&m) && m.ready());
+        m.silent[0] = Some(Instant::now().checked_sub(HOLD).unwrap());
+        assert_eq!(util(&mut m), None);
+        assert!(frozen(&m), "still to be told");
+        m.quick(&[0]);
+        assert!(!frozen(&m));
     }
 
     #[test]
@@ -741,9 +854,9 @@ mod tests {
         };
         w.child.kill().unwrap();
         let deadline = Instant::now() + START_TIMEOUT;
-        while !m.frozen() && Instant::now() < deadline {
+        while !frozen(&m) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            m.tick(Instant::now(), false, true);
+            m.tick(Instant::now(), false, &Awake::All);
         }
         retry_at(&m);
     }
@@ -778,7 +891,7 @@ mod tests {
 
         // Installed while the agent runs.
         VERSION.store(1, Ordering::SeqCst);
-        m.tick(now, false, true);
+        m.tick(now, false, &Awake::All);
         assert!(matches!(m.state, State::Off), "checked too often");
         now += DRIVER_CHECK;
         settle(&mut m, now);
@@ -788,12 +901,12 @@ mod tests {
         // Replaced, then changed adapters, then removed.
         VERSION.store(2, Ordering::SeqCst);
         now += DRIVER_CHECK;
-        m.tick(now, false, true);
+        m.tick(now, false, &Awake::All);
         assert!(matches!(m.state, State::Starting(_)), "a fresh worker");
-        assert!(m.frozen());
+        assert!(frozen(&m));
         settle(&mut m, now);
-        assert!(matches!(m.state, State::Ready(_)) && !m.frozen());
-        m.tick(now, true, true);
+        assert!(matches!(m.state, State::Ready(_)) && !frozen(&m));
+        m.tick(now, true, &Awake::All);
         assert!(matches!(m.state, State::Starting(_)), "a fresh worker");
         settle(&mut m, now);
         assert!(matches!(m.state, State::Ready(_)));
@@ -801,7 +914,7 @@ mod tests {
         now += DRIVER_CHECK;
         settle(&mut m, now);
         assert!(matches!(m.state, State::Off));
-        m.tick(now + HOLD, false, true);
+        m.tick(now + HOLD, false, &Awake::All);
         assert!(m.devices().is_empty());
     }
 }

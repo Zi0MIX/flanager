@@ -9,15 +9,20 @@
 //! otherwise. Only the `fdinfo` of known DRM fds is read on each sample.
 //! Clients are deduplicated by `(device, drm-client-id)` because one client
 //! can be reachable through several (dup'ed or inherited) fds.
+//!
+//! Each card is read on a thread of its own, so that a stuck driver costs only
+//! its own card's readings. Cards may come and go at any time.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flanager_proto::types::{GpuStats, ProcessRow};
 
 use super::power::{RuntimePm, poll_allowed};
 use super::{read_trim, read_u64};
+use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader};
 
 pub(super) enum Ask {
     /// Load and memory only.
@@ -25,7 +30,8 @@ pub(super) enum Ask {
     /// Everything, attributed to these processes.
     Detail {
         rows: Vec<ProcessRow>,
-        nvml_present: bool,
+        /// The [`CardSummary::id`] of each card that NVML reads.
+        in_nvml: Vec<String>,
     },
 }
 
@@ -37,6 +43,8 @@ pub(super) struct Reading {
 
 #[derive(Clone)]
 pub(super) struct CardSummary {
+    /// Name of the device in sysfs: for a PCI card its address.
+    pub id: String,
     pub name: String,
     pub is_nvidia: bool,
     pub util_pct: Option<f32>,
@@ -54,14 +62,20 @@ pub(super) struct Detail {
 
 /// For [`crate::device::DeviceThread`]: a driver that is being reset can
 /// block every read of its files.
-pub(super) fn open() -> crate::device::Reader<Ask, Reading> {
-    let mut drm = DrmGpus::discover();
+pub(super) fn open() -> Reader<Ask, Reading> {
+    let mut drm = DrmGpus::discover_at(Path::new("/sys/class/drm"));
     Box::new(move |ask| drm.read(ask))
 }
 
 const VENDOR_NVIDIA: u16 = 0x10de;
 const RESCAN_GPU_PROC: Duration = Duration::from_secs(5);
 const RESCAN_OTHER_PROC: Duration = Duration::from_secs(30);
+/// How often to look for cards that came or went.
+const RESCAN_CARDS: Duration = Duration::from_secs(10);
+/// Several cards may have to be waited for within one [`ANSWER_WAIT`].
+const CARD_WAIT: Duration = Duration::from_millis(ANSWER_WAIT.as_millis() as u64 / 4);
+/// Energy readings further apart than this do not tell the power now.
+const ENERGY_WINDOW: Duration = Duration::from_secs(10);
 
 /// Drivers that publish `drm-engine-*` / `drm-cycles-*` usage in fdinfo.
 const FDINFO_DRIVERS: &[&str] = &[
@@ -76,33 +90,111 @@ const SKIP_DRIVERS: &[&str] = &[
     "simple-framebuffer",
 ];
 
-#[derive(Debug, Clone)]
-struct Card {
-    name: String,
-    is_nvidia: bool,
-    fdinfo: bool,
+/// What the driver answers.
+#[derive(Debug, Default)]
+struct Files {
     busy: Option<PathBuf>,
     vram_used: Option<PathBuf>,
-    vram_total: Option<PathBuf>,
-    /// `mem_info_vram_total`, read once: capacity does not change.
-    vram_total_bytes: Option<u64>,
     temp: Option<PathBuf>,
     /// Instantaneous or averaged power in microwatts.
     power: Option<PathBuf>,
     /// Cumulative energy in microjoules (power derived from deltas).
     energy: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Raw {
+    util_pct: Option<f32>,
+    vram_used: Option<u64>,
+    temp_c: Option<f32>,
+    power_watts: Option<f32>,
+}
+
+/// Reads the files of one card; with `true` also the sensors.
+fn open_card() -> Reader<(Arc<Files>, bool), Raw> {
+    let mut energy_before: Option<(u64, Instant)> = None;
+    Box::new(move |(files, sensors)| {
+        let number = |f: &Option<PathBuf>| f.as_ref().and_then(read_u64);
+        let mut raw = Raw {
+            util_pct: number(&files.busy).map(|v| (v as f32).clamp(0.0, 100.0)),
+            vram_used: number(&files.vram_used),
+            ..Default::default()
+        };
+        if !sensors {
+            return raw;
+        }
+        raw.temp_c = files
+            .temp
+            .as_ref()
+            .and_then(super::read_i64)
+            .map(|m| m as f32 / 1000.0);
+        raw.power_watts = number(&files.power).map(|uw| uw as f32 / 1e6);
+        if raw.power_watts.is_none()
+            && let Some(energy) = number(&files.energy)
+        {
+            let now = Instant::now();
+            if let Some((before, at)) = energy_before.replace((energy, now)) {
+                let passed = now.duration_since(at);
+                if !passed.is_zero() && passed < ENERGY_WINDOW && energy >= before {
+                    let watts = (energy - before) as f64 / passed.as_secs_f64() / 1e6;
+                    raw.power_watts = Some(watts as f32);
+                }
+            }
+        }
+        raw
+    })
+}
+
+struct Card {
+    id: String,
+    name: String,
+    is_nvidia: bool,
+    fdinfo: bool,
+    files: Arc<Files>,
+    /// Read once: capacity does not change.
+    vram_total: Option<u64>,
     /// Set when the device can runtime-suspend (laptop discrete GPUs).
     pm: Option<RuntimePm>,
+    reader: DeviceThread<(Arc<Files>, bool), Raw>,
+    last: Raw,
+    /// Since when the driver has not answered.
+    silent: Option<Instant>,
+}
+
+impl Card {
+    /// Bring `last` up to date. Without an answer it stays for [`HOLD`].
+    fn read(&mut self, sensors: bool, now: Instant) {
+        match self.reader.ask((self.files.clone(), sensors), CARD_WAIT) {
+            Some(new) => {
+                self.last = if sensors {
+                    new
+                } else {
+                    Raw {
+                        util_pct: new.util_pct,
+                        vram_used: new.vram_used,
+                        ..self.last
+                    }
+                };
+                self.silent = None;
+            }
+            None => {
+                let since = *self.silent.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HOLD {
+                    self.last = Raw::default();
+                }
+            }
+        }
+    }
 }
 
 struct DrmGpus {
+    root: PathBuf,
+    /// The DRM nodes `cards` was made from, and when they were last listed.
+    entries: Vec<(String, PathBuf)>,
+    listed: Instant,
     cards: Vec<Card>,
     /// DRM node name (`card0`, `renderD128`) -> index into `cards`.
     nodes: HashMap<String, usize>,
-    util: Vec<Option<f32>>,
-    /// Last `mem_info_vram_used` reading per card, refreshed with `util`.
-    vram_used: Vec<Option<u64>>,
-    energy_prev: Vec<Option<(u64, Instant)>>,
     fd: Option<FdScanner>,
 }
 
@@ -156,6 +248,16 @@ fn read_card(dev: &Path) -> Option<Card> {
             }
         });
 
+    let pm = RuntimePm::probe(dev);
+    // Reading a sensor would wake a sleeping card; then its file must do.
+    let asleep = pm.as_ref().is_some_and(RuntimePm::asleep);
+    let works = |p: &PathBuf| {
+        if asleep {
+            p.exists()
+        } else {
+            read_u64(p).is_some()
+        }
+    };
     let existing = |f: &str| Some(dev.join(f)).filter(|p| p.exists());
     let hwmon = std::fs::read_dir(dev.join("hwmon"))
         .ok()
@@ -171,50 +273,74 @@ fn read_card(dev: &Path) -> Option<Card> {
             let power = ["power1_average", "power1_input"]
                 .iter()
                 .map(|f| h.join(f))
-                .find(|p| read_u64(p).is_some());
-            let energy = Some(h.join("energy1_input")).filter(|p| read_u64(p).is_some());
+                .find(works);
+            let energy = Some(h.join("energy1_input")).filter(works);
             (temp, power, energy)
         }
         None => (None, None, None),
     };
-    let vram_total = existing("mem_info_vram_total");
     Some(Card {
+        id: dev.file_name()?.to_string_lossy().into_owned(),
         name,
         is_nvidia: vendor == Some(VENDOR_NVIDIA),
         fdinfo: driver
             .as_deref()
             .is_some_and(|d| FDINFO_DRIVERS.contains(&d)),
-        busy: existing("gpu_busy_percent"),
-        vram_used: existing("mem_info_vram_used"),
-        vram_total_bytes: vram_total.as_ref().and_then(read_u64),
-        vram_total,
-        temp,
-        power,
-        energy,
-        pm: RuntimePm::probe(dev),
+        files: Arc::new(Files {
+            busy: existing("gpu_busy_percent"),
+            vram_used: existing("mem_info_vram_used"),
+            temp,
+            power,
+            energy,
+        }),
+        vram_total: read_u64(dev.join("mem_info_vram_total")),
+        pm,
+        reader: DeviceThread::new("flanager-drm-card", open_card),
+        last: Raw::default(),
+        silent: None,
     })
 }
 
-fn read_busy(c: &Card) -> Option<f32> {
-    c.busy
-        .as_ref()
-        .and_then(read_u64)
-        .map(|v| (v as f32).clamp(0.0, 100.0))
+/// The nodes below `root` and their devices, cards first.
+fn list_nodes(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_string();
+                    let dev = std::fs::canonicalize(e.path().join("device")).ok()?;
+                    (is_card_node(&name) || name.starts_with("renderD")).then_some((name, dev))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by_key(|(n, _)| {
+        let num: u32 = n
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .unwrap_or(u32::MAX);
+        (!is_card_node(n), num)
+    });
+    entries
 }
 
 impl DrmGpus {
     fn read(&mut self, ask: Ask) -> Reading {
+        if self.listed.elapsed() >= RESCAN_CARDS {
+            self.listed = Instant::now();
+            if list_nodes(&self.root) != self.entries {
+                tracing::info!("graphics cards changed");
+                *self = Self::discover_at(&self.root);
+            }
+        }
         let detail = match ask {
             Ask::Summary => {
                 self.sample_util();
                 None
             }
-            Ask::Detail {
-                mut rows,
-                nvml_present,
-            } => {
+            Ask::Detail { mut rows, in_nvml } => {
                 let mut gpus = Vec::new();
-                let notes = self.detail(&mut gpus, &mut rows, nvml_present);
+                let notes = self.detail(&mut gpus, &mut rows, &in_nvml);
                 let processes = rows
                     .into_iter()
                     .filter(|p| p.gpu_pct.is_some() || p.gpu_vram_bytes.is_some())
@@ -230,41 +356,19 @@ impl DrmGpus {
         let cards = self
             .cards
             .iter()
-            .enumerate()
-            .map(|(i, c)| CardSummary {
+            .map(|c| CardSummary {
+                id: c.id.clone(),
                 name: c.name.clone(),
                 is_nvidia: c.is_nvidia,
-                util_pct: self.util[i],
-                vram: (self.vram_used[i], c.vram_total_bytes),
+                util_pct: c.last.util_pct,
+                vram: (c.last.vram_used, c.vram_total),
             })
             .collect();
         Reading { cards, detail }
     }
 
-    fn discover() -> Self {
-        Self::discover_at(Path::new("/sys/class/drm"))
-    }
-
     fn discover_at(root: &Path) -> Self {
-        let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(root)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let name = e.file_name().to_str()?.to_string();
-                        let dev = std::fs::canonicalize(e.path().join("device")).ok()?;
-                        Some((name, dev))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        entries.sort_by_key(|(n, _)| {
-            let num: u32 = n
-                .trim_start_matches(|c: char| !c.is_ascii_digit())
-                .parse()
-                .unwrap_or(u32::MAX);
-            (!is_card_node(n), num)
-        });
-
+        let entries = list_nodes(root);
         let mut cards = Vec::new();
         let mut devs: Vec<PathBuf> = Vec::new();
         let mut nodes = HashMap::new();
@@ -286,23 +390,15 @@ impl DrmGpus {
                 nodes.insert(name.clone(), i);
             }
         }
-        let n = cards.len();
         let fd = cards.iter().any(|c| c.fdinfo).then(FdScanner::default);
         Self {
+            root: root.to_path_buf(),
+            entries,
+            listed: Instant::now(),
             cards,
             nodes,
-            util: vec![None; n],
-            vram_used: vec![None; n],
-            energy_prev: vec![None; n],
             fd,
         }
-    }
-
-    fn visible(&self, nvml_present: bool) -> impl Iterator<Item = (usize, &Card)> {
-        self.cards
-            .iter()
-            .enumerate()
-            .filter(move |(_, c)| !(nvml_present && c.is_nvidia))
     }
 
     /// Read device utilization and VRAM in use (cheap: two sysfs files per
@@ -311,28 +407,26 @@ impl DrmGpus {
     /// cards are read only occasionally (see [`super::power`]).
     fn sample_util(&mut self) {
         let now = Instant::now();
-        for (i, c) in self.cards.iter_mut().enumerate() {
-            if c.busy.is_none() && c.vram_used.is_none() {
+        for c in &mut self.cards {
+            if c.files.busy.is_none() && c.files.vram_used.is_none() {
                 continue;
             }
             if c.pm.as_ref().is_some_and(RuntimePm::asleep) {
-                if c.busy.is_some() {
-                    self.util[i] = Some(0.0);
+                if c.files.busy.is_some() {
+                    c.last.util_pct = Some(0.0);
                 }
             } else if poll_allowed(&mut c.pm, now, false) {
-                self.util[i] = read_busy(c);
-                self.vram_used[i] = c.vram_used.as_ref().and_then(read_u64);
+                c.read(false, now);
             }
         }
     }
 
     /// Fill `gpus` with DRM devices and attribute per-process GPU usage.
-    /// Uses the utilization read by the preceding `sample_util`.
     fn detail(
         &mut self,
         gpus: &mut Vec<GpuStats>,
         rows: &mut [ProcessRow],
-        nvml_present: bool,
+        in_nvml: &[String],
     ) -> Vec<String> {
         let mut notes = Vec::new();
         let attribution = match &mut self.fd {
@@ -352,64 +446,42 @@ impl DrmGpus {
         };
 
         let now = Instant::now();
-        let visible: Vec<usize> = self.visible(nvml_present).map(|(i, _)| i).collect();
-        for i in visible {
-            if !poll_allowed(&mut self.cards[i].pm, now, true) {
-                let c = &self.cards[i];
-                notes.push(format!(
-                    "{} is powered down (runtime suspend); it is not read until it wakes, so the agent does not keep it awake.",
-                    c.name
-                ));
+        for (i, c) in self.cards.iter_mut().enumerate() {
+            if in_nvml.contains(&c.id) {
+                continue;
+            }
+            if !poll_allowed(&mut c.pm, now, true) {
+                notes.push(crate::gpu::asleep_note(&c.name));
                 gpus.push(GpuStats {
                     name: c.name.clone(),
                     util_pct: Some(0.0),
                     ..Default::default()
                 });
-                self.energy_prev[i] = None;
                 continue;
             }
-            if self.cards[i].pm.is_some() {
-                // Throttled in the background tier; fresh while watched.
-                self.util[i] = read_busy(&self.cards[i]);
+            c.read(true, now);
+            if let Some(since) = c.silent {
+                notes.push(crate::gpu::silent_note(&c.name, since));
             }
-            let c = &self.cards[i];
-            let mut power_watts = c
-                .power
-                .as_ref()
-                .and_then(read_u64)
-                .map(|uw| uw as f32 / 1e6);
-            if let Some(e) = c.energy.as_ref().and_then(read_u64) {
-                if let Some((prev, at)) = self.energy_prev[i] {
-                    let secs = now.duration_since(at).as_secs_f64();
-                    if power_watts.is_none() && secs > 0.0 && e >= prev {
-                        power_watts = Some(((e - prev) as f64 / secs / 1e6) as f32);
-                    }
-                }
-                self.energy_prev[i] = Some((e, now));
-            }
-            let util_pct = self.util[i];
-            let vram_used_bytes = c.vram_used.as_ref().and_then(read_u64);
+            let raw = c.last;
             let (unattributed_util_pct, unattributed_vram_bytes) = match &attribution {
-                Some(a) if a.complete() && c.fdinfo => (
+                // There is nothing to compare frozen readings with.
+                Some(a) if a.complete() && c.fdinfo && c.silent.is_none() => (
                     crate::gpu::unattributed_util(
-                        util_pct,
+                        raw.util_pct,
                         a.util[i].as_ref().map(|v| v.iter().copied()),
                     ),
-                    crate::gpu::unattributed_vram(vram_used_bytes, Some(a.vram[i].iter().copied())),
+                    crate::gpu::unattributed_vram(raw.vram_used, Some(a.vram[i].iter().copied())),
                 ),
                 _ => (None, None),
             };
             gpus.push(GpuStats {
                 name: c.name.clone(),
-                util_pct,
-                vram_used_bytes,
-                vram_total_bytes: c.vram_total.as_ref().and_then(read_u64),
-                temp_c: c
-                    .temp
-                    .as_ref()
-                    .and_then(super::read_i64)
-                    .map(|m| m as f32 / 1000.0),
-                power_watts,
+                util_pct: raw.util_pct,
+                vram_used_bytes: raw.vram_used,
+                vram_total_bytes: c.vram_total,
+                temp_c: raw.temp_c,
+                power_watts: raw.power_watts,
                 unattributed_util_pct,
                 unattributed_vram_bytes,
             });
@@ -835,7 +907,7 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         assert_eq!(g.nodes.get("renderD128"), Some(&0));
         assert!(g.fd.is_some());
         // Capacity is known from discovery, usage after the first sample.
-        assert_eq!(g.cards[0].vram_total_bytes, Some(17163091968));
+        assert_eq!(g.cards[0].vram_total, Some(17163091968));
         let r = g.read(Ask::Summary);
         assert_eq!(r.cards.len(), 1);
         assert_eq!(r.cards[0].name, "AMD GPU 0x73bf");
@@ -845,7 +917,7 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         let gpus = g
             .read(Ask::Detail {
                 rows: Vec::new(),
-                nvml_present: false,
+                in_nvml: Vec::new(),
             })
             .detail
             .unwrap()
@@ -859,6 +931,11 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         // No processes and full visibility: everything is unattributed.
         assert_eq!(s.unattributed_util_pct, Some(37.0));
         assert_eq!(s.unattributed_vram_bytes, Some(1 << 30));
+
+        // Gone, for example an external card that was unplugged.
+        fs::remove_dir_all(&drm).unwrap();
+        g.listed = Instant::now().checked_sub(RESCAN_CARDS).unwrap();
+        assert!(g.read(Ask::Summary).cards.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

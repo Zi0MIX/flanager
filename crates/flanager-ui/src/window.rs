@@ -24,11 +24,12 @@ use crate::perf::VIEW_ENV;
 
 /// Tells a restarted program about its predecessor, see [`Restart`].
 const RESTART_ENV: &str = "FLANAGER_WINDOW";
-/// Pause before the window is opened again: the driver needs it, and one
-/// that keeps failing must not make the window flicker.
+/// Pause before the window is opened again, longer after every loss: the
+/// driver needs it, and one that keeps failing must not make the window
+/// flicker.
 const PAUSE: Duration = Duration::from_secs(2);
 /// How long to wait for a graphics card before settling for software
-/// rendering.
+/// rendering, and then for one that a window can be opened on.
 const CARD_WAIT: Duration = Duration::from_secs(60);
 /// Give up when the window was lost more often than this within
 /// `LOSS_PERIOD`.
@@ -218,13 +219,23 @@ pub fn run(create: Create) -> Result<(), UiError> {
     let restart = std::env::var(RESTART_ENV)
         .ok()
         .and_then(|v| Restart::decode(&v));
-    if restart.is_some() {
-        wait_for_card();
+    if let Some(r) = restart {
+        wait_for_card(PAUSE * r.losses.clamp(1, MAX_LOSSES) as u32);
     }
     let remains = Remains::default();
     let placement = restart.map(|r| r.placement);
-    let result = catch_unwind(AssertUnwindSafe(|| open(create, &remains, placement)));
-    let Some(app) = remains.app.take() else {
+    let mut create = Some(create);
+    let start = Instant::now();
+    let result = loop {
+        let opened = catch_unwind(AssertUnwindSafe(|| open(&mut create, &remains, placement)));
+        // The app was not even created: the driver is not ready yet.
+        let early = create.is_some() && !matches!(opened, Ok(Ok(())));
+        if !early || restart.is_none() || start.elapsed() >= CARD_WAIT {
+            break opened;
+        }
+        std::thread::sleep(PAUSE);
+    };
+    let Some(mut app) = remains.app.take() else {
         return result.unwrap_or_else(|panic| resume_unwind(panic));
     };
 
@@ -237,7 +248,13 @@ pub fn run(create: Create) -> Result<(), UiError> {
         .next(now, remains.placement.get())
         .ok_or_else(|| UiError::Graphics("the graphics driver keeps failing".into()))?;
     let start = Instant::now();
-    while app.updating() && start.elapsed() < UPDATE_WAIT {
+    loop {
+        if app.restart_for_update() {
+            return Ok(());
+        }
+        if !app.updating() || start.elapsed() >= UPDATE_WAIT {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
     tracing::info!("starting again to get the window back");
@@ -256,10 +273,10 @@ pub fn run(create: Create) -> Result<(), UiError> {
 
 /// Give the driver a moment, then wait until there is a graphics card: an
 /// installation first takes the old driver away.
-fn wait_for_card() {
+fn wait_for_card(pause: Duration) {
+    std::thread::sleep(pause);
     let start = Instant::now();
     loop {
-        std::thread::sleep(PAUSE);
         if flanager_collect::graphics_card_present() {
             return;
         }
@@ -267,12 +284,17 @@ fn wait_for_card() {
             tracing::warn!("no graphics card came back; trying without");
             return;
         }
+        std::thread::sleep(PAUSE);
     }
 }
 
-fn open(create: Create, remains: &Remains, placement: Option<Placement>) -> Result<(), UiError> {
+/// Takes `create` once a window is there.
+fn open(
+    create: &mut Option<Create>,
+    remains: &Remains,
+    placement: Option<Placement>,
+) -> Result<(), UiError> {
     let loss = Loss::default();
-    let mut create = Some(create);
     let attempts = backends();
     let mut last_err = String::new();
     for (i, backends) in attempts.iter().enumerate() {

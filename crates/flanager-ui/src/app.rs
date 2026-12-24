@@ -275,6 +275,19 @@ impl FlanagerApp {
         self.updates.busy()
     }
 
+    /// Start the updated program if it is waiting for this one to end. If so,
+    /// the caller must end it, whether or not the start worked.
+    pub fn restart_for_update(&mut self) -> bool {
+        if !self.restarting && self.updates.must_restart() {
+            self.restarting = true;
+            self.fleet.shutdown();
+            if let Err(e) = self.updates.restart() {
+                tracing::error!("{e}");
+            }
+        }
+        self.restarting
+    }
+
     fn matches_filter(&self, r: &HostRow) -> bool {
         let needle = self.host_filter.trim().to_lowercase();
         let tag_ok = match &self.tag {
@@ -1439,12 +1452,7 @@ impl FlanagerApp {
             self.hardware.clear();
         }
         self.kill_dialog(ctx);
-        if self.updates.dialog(ctx, &self.fleet) == Next::Restart && !self.restarting {
-            self.restarting = true;
-            self.fleet.shutdown();
-            if let Err(e) = self.updates.restart() {
-                tracing::error!("{e}");
-            }
+        if self.updates.dialog(ctx, &self.fleet) == Next::Restart && self.restart_for_update() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

@@ -24,7 +24,8 @@
 //!     /// enumeration). Fills disk totals, CPU temperature, GPU max, running
 //!     /// container count, and `process_count` when `procs_fresh` is false.
 //!     /// `elapsed` is seconds since the previous sample (`None` on the first).
-//!     fn summary(&mut self, s: &mut HostSummary, elapsed: Option<f64>, procs_fresh: bool);
+//!     /// With `detail_follows` the GPU figures may be left to `detail`.
+//!     fn summary(&mut self, s: &mut HostSummary, elapsed: Option<f64>, procs_fresh: bool, detail_follows: bool);
 //!     /// Called after `summary` on detail samples, with `d` pre-filled by the
 //!     /// baseline (processes from `native_processes` or sysinfo). Adds
 //!     /// devices, GPUs, sensors, process provenance, per-process GPU and
