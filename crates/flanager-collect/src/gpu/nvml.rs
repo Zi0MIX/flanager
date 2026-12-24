@@ -184,6 +184,12 @@ impl RawDevice {
             .flatten()
             .map(|(pid, (_, shown))| (*pid, *shown))
     }
+
+    /// `(pid, bytes)` of the processes with memory on the device.
+    pub(super) fn process_vram(&self) -> impl Iterator<Item = (u32, u64)> {
+        let known = self.procs.vram.iter().flatten();
+        known.filter_map(|(pid, bytes)| Some((*pid, (*bytes)?)))
+    }
 }
 
 /// Every device that was asked failed in a way that is not "unsupported":

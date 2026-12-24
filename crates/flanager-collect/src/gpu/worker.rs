@@ -284,7 +284,11 @@ pub struct NvmlMonitor {
     generation: u64,
     driver: Option<String>,
     next_check: Option<Instant>,
+    /// Pause before the next worker after one failed.
     retry: Duration,
+    /// How long a worker that could not open every card may go on before
+    /// another one tries.
+    reopen: Duration,
 }
 
 impl NvmlMonitor {
@@ -323,6 +327,7 @@ impl NvmlMonitor {
             driver: None,
             next_check: None,
             retry: RETRY_MIN,
+            reopen: RETRY_MIN,
         }
     }
 
@@ -372,6 +377,7 @@ impl NvmlMonitor {
                 );
                 self.driver = driver;
                 self.retry = RETRY_MIN;
+                self.reopen = RETRY_MIN;
             }
         }
         let running = matches!(self.state, State::Starting(_) | State::Ready(_));
@@ -382,18 +388,19 @@ impl NvmlMonitor {
             self.fresh.fill(false);
             if matches!(self.state, State::Ready(_)) {
                 self.retry = RETRY_MIN;
+                self.reopen = RETRY_MIN;
             }
             self.state = State::Waiting(now);
         } else if running && !self.opened.covers(awake) {
             self.replace(State::Waiting(now), now);
         } else if self.incomplete
-            && matches!(&self.state, State::Ready(w) if w.since.elapsed() >= self.retry)
+            && matches!(&self.state, State::Ready(w) if w.since.elapsed() >= self.reopen)
             && stuck_workers() == 0
         {
             // A card that was not ready yet, or one that hangs: hence the
             // growing pauses, and not while the last attempt is still stuck.
             self.replace(State::Waiting(now), now);
-            self.retry = (self.retry * 2).min(RETRY_MAX);
+            self.reopen = (self.reopen * 2).min(RETRY_MAX);
         }
         if awake.any()
             && matches!(self.state, State::Waiting(at) if now >= at)
@@ -440,10 +447,13 @@ impl NvmlMonitor {
     }
 
     fn loaded(&mut self, devices: Vec<DeviceInfo>) {
-        tracing::info!(devices = devices.len(), "NVML loaded");
         // The same cards again: their last readings stay until the first new
-        // ones, and callers need not rebuild anything.
-        if devices != self.devices {
+        // ones, and callers need not rebuild anything. On a laptop that is
+        // every minute, so not worth a line in the log.
+        if devices == self.devices {
+            tracing::debug!("NVML loaded again");
+        } else {
+            tracing::info!(devices = devices.len(), "NVML loaded");
             self.set_devices(devices);
         }
         self.lost = None;
@@ -528,11 +538,26 @@ impl NvmlMonitor {
         )
     }
 
+    /// The last known memory use of a device's processes.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn process_vram(&self, device: usize) -> impl Iterator<Item = (u32, u64)> {
+        let last = self.last.get(device);
+        last.into_iter().flat_map(RawDevice::process_vram)
+    }
+
+    /// The last known readings of a device.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn stats(&self, device: usize) -> Option<&flanager_proto::GpuStats> {
+        self.last.get(device).map(|d| &d.stats)
+    }
+
     /// How long until the next worker is started, if one is due at all.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn next_start(&self, now: Instant) -> Option<Duration> {
         match self.state {
-            State::Waiting(at) => Some(at.saturating_duration_since(now)),
+            State::Waiting(at) if stuck_workers() < MAX_STUCK => {
+                Some(at.saturating_duration_since(now))
+            }
             _ => None,
         }
     }
@@ -612,18 +637,20 @@ impl NvmlMonitor {
         }
     }
 
-    /// The answer about one device. When there is nothing in it but there
-    /// was before, the device has gone silent and keeps its last readings.
+    /// The answer about one device. With nothing in it, the device is silent
+    /// and keeps its last readings, if any.
     fn take_in(&mut self, i: usize, new: RawDevice) {
         self.fresh[i] = true;
         if !new.is_silent() {
             self.silent[i] = None;
-        } else if !self.last[i].is_silent() {
-            // It expires in `tick`.
+            self.last[i] = new;
+        } else {
+            // They expire in `tick`.
             self.silent[i].get_or_insert_with(Instant::now);
-            return;
+            if self.last[i].is_silent() {
+                self.last[i] = new;
+            }
         }
-        self.last[i] = new;
     }
 
     /// End the current worker, if any, and schedule the next one.
@@ -839,7 +866,7 @@ mod tests {
         assert!(m.ready());
         m.tick(Instant::now(), false, &Awake::All);
         assert!(m.ready(), "too early");
-        m.retry = Duration::ZERO;
+        m.reopen = Duration::ZERO;
         m.tick(Instant::now(), false, &Awake::All);
         assert!(m.starting());
     }
@@ -976,6 +1003,12 @@ mod tests {
         assert!(frozen(&m), "still to be told");
         m.quick(&[0]);
         assert!(!frozen(&m));
+
+        // Also one that has never given any reading.
+        let mut m = monitor(|| fake("gone"));
+        m.asked = Some((Instant::now(), vec![0]));
+        m.absorb(Reply::Quick(vec![Quick::default()]));
+        assert!(frozen(&m) && m.load(0).0.is_none());
     }
 
     #[test]

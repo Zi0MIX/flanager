@@ -92,7 +92,10 @@ Configuration templates live in [`examples/`](examples/):
   `allow_actions = true` on remote agents).
 - **Hardware**: **Hardware > Network** blurs IP addresses until clicked for the
   current visit. **Hardware > CPU** displays Linux topology/clocks/hwmon/powercap
-  or Windows Ryzen PawnIO telemetry when available.
+  or Windows Ryzen PawnIO telemetry when available. While a graphics driver is
+  updated or restarted, its cards show their last readings with a note, for up
+  to 30 s; the desktop window reopens by itself if it was drawn by that card. An
+  idle laptop GPU is only checked now and then, so that it can power down.
 - **Updates**: the top bar shows when a newer release can be installed. The
   dialog updates this computer and the agents, one agent at a time.
 - **Shortcuts**: `/` search, `Space` pause selected host, `Up`/`Down` switch

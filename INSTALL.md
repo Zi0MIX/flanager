@@ -227,6 +227,10 @@ Special cases:
   `["docker"]` and list its ID in `linked_guests = [...]` on the parent host. A
   tagged guest whose first endpoint is loopback (`127.0.0.1` or `localhost`)
   automatically links under the local machine.
+- **NVIDIA cards**: flanager loads NVIDIA's library only in a second process of
+  its own (`gpu-worker`, on Linux `flanager-gpu`), which comes and goes. Where
+  that fails on Windows, all other GPU readings remain and a note says that load
+  from CUDA programs may be missing.
 - **Graphics backend / laptops**: set `WGPU_BACKEND=dx12`, `vulkan`, or `gl` to
   override the default graphics API. Set `max_fps = 30` in `[ui]` on laptops.
 

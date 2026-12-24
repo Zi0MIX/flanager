@@ -3,7 +3,9 @@
 //! temperature and power from the graphics kernel ([`super::kmt`]). Those
 //! counters can miss CUDA programs entirely, so NVML, in its worker process,
 //! adds the load it sees; it also tells how many watts an NVIDIA card's 100%
-//! power stands for. Without the worker, Windows' figures remain.
+//! power stands for. Without the worker, Windows' figures remain. A compute
+//! card without a display driver (TCC mode) is no graphics adapter to
+//! Windows, so all its readings are NVML's.
 //!
 //! Drivers are only asked about a card when [`Rest`] allows it, so that a
 //! laptop's discrete GPU can power down. The sensors of each card are read on
@@ -19,7 +21,7 @@ use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
 use super::kmt::{self, PciAddress};
 use super::sleep::{Access, Device, Rest};
 use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader, Request};
-use crate::gpu::nvml::Awake;
+use crate::gpu::nvml::{Awake, DeviceInfo};
 use crate::gpu::worker::NvmlMonitor;
 
 /// Several cards may have to be waited for within one [`ANSWER_WAIT`].
@@ -118,6 +120,8 @@ struct Cards {
     /// Watts at 100% power.
     limits: HashMap<PciAddress, f32>,
     has_battery: bool,
+    /// There has been an NVIDIA adapter.
+    nvidia_seen: bool,
     last: Vec<Card>,
 }
 
@@ -136,6 +140,7 @@ impl Cards {
             nvml,
             limits: HashMap::new(),
             has_battery: super::sys::has_battery(),
+            nvidia_seen: false,
             last: Vec::new(),
         }
     }
@@ -148,7 +153,15 @@ impl Cards {
             None => PdhGpuSample::default(),
         };
         self.allow_access(now, &mut pdh);
-        self.nvml.tick(now, changed, &awake(&self.slots));
+        self.nvidia_seen |= self.slots.iter().any(|s| s.adapter.nvidia);
+        // NVML may still know a card that Windows does not list. But when the
+        // adapter has only gone, its driver is being replaced: stay away.
+        let awake = if self.nvidia_seen || self.has_battery {
+            awake(&self.slots)
+        } else {
+            Awake::All
+        };
+        self.nvml.tick(now, changed, &awake);
         if self.nvml.generation() != self.nvml_generation {
             self.nvml_generation = self.nvml.generation();
             self.limits
@@ -161,6 +174,7 @@ impl Cards {
         }
 
         let held = self.add_nvml(now, tier, &mut pdh);
+        let unlisted = self.unlisted(now, &mut pdh);
         let fresh = self
             .slots
             .iter_mut()
@@ -194,6 +208,7 @@ impl Cards {
                     cuda_unknown: s.cuda_unknown && s.access != Access::Down,
                 }
             })
+            .chain(unlisted)
             .collect();
         self.last = hold(std::mem::take(&mut self.last), fresh, tier, now);
         for (luid, since) in held {
@@ -219,8 +234,10 @@ impl Cards {
                 .device
                 .and_then(Device::powered_down)
                 // A restarting driver also turns its card off, but there the
-                // counters are gone and the last readings are to be kept.
-                .filter(|down| !down || laptop || known.is_some());
+                // counters are gone and the last readings are to be kept. On
+                // a laptop it may as well be asleep, also while the integrated
+                // GPU that makes it one is missing.
+                .filter(|down| !down || self.has_battery || known.is_some());
             s.access = s.rest.access(
                 now,
                 laptop,
@@ -248,13 +265,15 @@ impl Cards {
             .devices()
             .iter()
             .map(|d| {
-                let pci = kmt::parse_bus_id(d.bus_id.as_deref()?)?;
-                self.slots
-                    .iter()
-                    .position(|s| s.pci == Some(pci) && s.access == Access::Open)
+                let slot = self.slot_of(d)?;
+                (self.slots[slot].access == Access::Open).then_some(slot)
             })
             .collect();
-        let asleep: Vec<bool> = slots.iter().map(Option::is_none).collect();
+        let asleep: Vec<bool> = slots
+            .iter()
+            .zip(self.nvml.devices())
+            .map(|(slot, d)| slot.is_none() && !self.is_unlisted(d))
+            .collect();
         self.nvml.refresh(tier == Tier::Detail, &asleep);
         // A card counts as looked at when NVML has answered for it, or when
         // there is no answer to expect: reading its sensors on and on would
@@ -268,15 +287,16 @@ impl Cards {
             }
             let expected = s.adapter.nvidia
                 && (self.nvml.starting() || self.nvml.ready() && slots.contains(&Some(i)));
-            // The last readings will do for a while.
-            let held = slots
-                .iter()
-                .position(|slot| *slot == Some(i))
-                .is_some_and(|d| {
-                    let since = self.nvml.silent_since(d);
-                    since.is_none_or(|t| now.saturating_duration_since(t) < HOLD)
-                });
-            s.cuda_unknown = s.adapter.nvidia && !held && !self.nvml.starting();
+            // The last reading will do until it expires, and the first one
+            // may take a moment.
+            let known = slots.iter().position(|d| *d == Some(i)).is_some_and(|d| {
+                let since = self.nvml.silent_since(d);
+                self.nvml.load(d).0.is_some()
+                    || since.is_some_and(|t| now.saturating_duration_since(t) < NVML_LATE)
+            });
+            if known || !self.nvml.starting() {
+                s.cuda_unknown = s.adapter.nvidia && !known;
+            }
             if tier == Tier::Detail && !expected {
                 let next = next.filter(|_| s.adapter.nvidia);
                 s.rest.unanswered(now, vram_in_use(pdh, &s.adapter), next);
@@ -305,6 +325,49 @@ impl Cards {
             pdh.add_nvml(luid, util, procs);
         }
         held
+    }
+
+    /// The adapter that is this NVML device.
+    fn slot_of(&self, d: &DeviceInfo) -> Option<usize> {
+        let pci = kmt::parse_bus_id(d.bus_id.as_deref()?)?;
+        self.slots.iter().position(|s| s.pci == Some(pci))
+    }
+
+    /// Whether only NVML knows this device. On a laptop such a card is left
+    /// alone, as nothing tells whether it sleeps.
+    fn is_unlisted(&self, d: &DeviceInfo) -> bool {
+        let mut nvidia = self.slots.iter().filter(|s| s.adapter.nvidia);
+        !self.has_battery && self.slot_of(d).is_none() && nvidia.all(|s| s.pci.is_some())
+    }
+
+    /// The cards that only NVML knows; their processes are added to `pdh`.
+    fn unlisted(&self, now: Instant, pdh: &mut PdhGpuSample) -> Vec<Card> {
+        let mut out = Vec::new();
+        for (i, d) in self.nvml.devices().iter().enumerate() {
+            let Some(stats) = self.nvml.stats(i).filter(|_| self.is_unlisted(d)) else {
+                continue;
+            };
+            // Windows counts its LUIDs up from zero.
+            let luid = u64::MAX - i as u64;
+            pdh.add_nvml(luid, stats.util_pct, self.nvml.load(i).1);
+            for (pid, bytes) in self.nvml.process_vram(i) {
+                pdh.proc_vram.entry(pid).or_default().push((luid, bytes));
+            }
+            let late = |t: &Instant| now.saturating_duration_since(*t) >= NVML_LATE;
+            out.push(Card {
+                name: stats.name.clone(),
+                luid,
+                pci: d.bus_id.as_deref().and_then(kmt::parse_bus_id),
+                util_pct: stats.util_pct,
+                vram_used: stats.vram_used_bytes,
+                vram_total: stats.vram_total_bytes,
+                temp_c: stats.temp_c,
+                power_watts: stats.power_watts,
+                frozen: self.nvml.silent_since(i).filter(late),
+                ..Default::default()
+            });
+        }
+        out
     }
 
     /// Notice adapters that came, went or restarted. Returns whether any did.
