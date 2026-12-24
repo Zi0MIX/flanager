@@ -171,7 +171,7 @@ impl OsProvider {
 
         self.read_gpus(Tier::Summary, ANSWER_WAIT);
         let cards = &self.gpus.cards;
-        s.gpu_max_pct = cards.iter().filter_map(|c| c.util_pct).reduce(f32::max);
+        s.set_gpu_load(cards.iter().map(|c| c.util_pct));
         (s.gpu_vram_used_bytes, s.gpu_vram_total_bytes) = gpu_memory(cards);
 
         if let Some(d) = &self.docker {
@@ -288,7 +288,7 @@ impl OsProvider {
                 .map(|l| l.iter().map(|(_, b)| *b).sum());
         }
 
-        d.summary.gpu_max_pct = gpus.iter().filter_map(|g| g.util_pct).reduce(f32::max);
+        d.summary.set_gpu_load(gpus.iter().map(|g| g.util_pct));
         (
             d.summary.gpu_vram_used_bytes,
             d.summary.gpu_vram_total_bytes,

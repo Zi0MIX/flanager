@@ -94,7 +94,7 @@ fn key(col: FleetCol, r: &HostRow) -> f64 {
     match col {
         FleetCol::Cpu => s.map(|s| s.cpu_total_pct as f64),
         FleetCol::Ram => r.ram_pct().map(f64::from),
-        FleetCol::Gpu => s.and_then(|s| s.gpu_max_pct).map(f64::from),
+        FleetCol::Gpu => s.and_then(|s| s.gpu_load()).map(|l| l.total_pct.into()),
         FleetCol::GpuMem => r.gpu_mem_pct().map(f64::from),
         FleetCol::Temp => s.and_then(|s| s.cpu_temp_c).map(f64::from),
         FleetCol::Disk => s.map(|s| (s.disk_read_bps + s.disk_write_bps) as f64),
@@ -439,12 +439,17 @@ fn paint_cell(p: &egui::Painter, cell: Rect, col: FleetCol, r: &HostRow) {
             );
         }
         FleetCol::Cpu | FleetCol::Gpu => {
+            // The reading, and how much of the host's capacity it is.
             let (v, hue) = match col {
-                FleetCol::Cpu => (s.map(|s| s.cpu_total_pct), t.cpu),
-                _ => (s.and_then(|s| s.gpu_max_pct), t.gpu),
+                FleetCol::Cpu => (s.map(|s| (s.cpu_total_pct, s.cpu_total_pct)), t.cpu),
+                _ => (
+                    s.and_then(|s| s.gpu_load())
+                        .map(|l| (l.total_pct, l.share_pct())),
+                    t.gpu,
+                ),
             };
             match v {
-                Some(v) => {
+                Some((v, share)) => {
                     paint_text(
                         p,
                         Pos2::new(inner.left(), line1),
@@ -458,7 +463,7 @@ fn paint_cell(p: &egui::Painter, cell: Rect, col: FleetCol, r: &HostRow) {
                         Pos2::new(inner.left(), line2 - 1.0),
                         Vec2::new(w, 3.0),
                     );
-                    paint_meter(p, m, v / 100.0, load_shade(hue, v));
+                    paint_meter(p, m, share / 100.0, load_shade(hue, share));
                 }
                 None => missing(p, false),
             }
@@ -615,13 +620,13 @@ pub fn issues_list(ui: &mut Ui, issues: &[(usize, String, Finding)]) -> Option<u
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{ConnState, Freshness};
     use crate::widgets::Status;
     use flanager_proto::HostSummary;
 
-    fn row(idx: usize, vram: Option<(u64, u64)>) -> HostRow {
+    pub(crate) fn row(idx: usize, vram: Option<(u64, u64)>) -> HostRow {
         HostRow {
             idx,
             parent: None,

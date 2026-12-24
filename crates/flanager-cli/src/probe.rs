@@ -283,7 +283,9 @@ fn summary_line(s: &HostSummary, total_mem: u64) -> String {
         fmt::pct(s.cpu_total_pct),
         fmt::bytes_short(s.mem_used_bytes),
         fmt::bytes_short(total_mem),
-        s.gpu_max_pct.map(fmt::pct).unwrap_or("-".into()),
+        s.gpu_load()
+            .map(|l| fmt::pct(l.total_pct))
+            .unwrap_or("-".into()),
         s.gpu_vram_used_bytes
             .zip(s.gpu_vram_total_bytes)
             .map(|(u, t)| format!("{}/{}", fmt::bytes_short(u), fmt::bytes_short(t)))

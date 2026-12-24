@@ -78,6 +78,54 @@ impl HostStaticInfo {
     }
 }
 
+/// GPU load added up over a host's cards: two saturated cards are 200%.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuLoad {
+    pub total_pct: f32,
+    /// Cards that report their load; `total_pct` can reach 100 for each.
+    pub cards: u8,
+}
+
+impl GpuLoad {
+    /// The load when every card is saturated.
+    pub fn full_pct(&self) -> f32 {
+        f32::from(self.cards.max(1)) * 100.0
+    }
+
+    /// Share of all cards together in use, 0 to 100.
+    pub fn share_pct(&self) -> f32 {
+        self.total_pct / self.full_pct() * 100.0
+    }
+}
+
+impl HostSummary {
+    /// Record the load of every card; one that does not report it is left out.
+    pub fn set_gpu_load(&mut self, cards: impl IntoIterator<Item = Option<f32>>) {
+        self.gpu_max_pct = None;
+        self.gpu_total = None;
+        for pct in cards.into_iter().flatten() {
+            self.gpu_max_pct = Some(self.gpu_max_pct.map_or(pct, |m| m.max(pct)));
+            let sum = self.gpu_total.get_or_insert(GpuLoad {
+                total_pct: 0.0,
+                cards: 0,
+            });
+            sum.total_pct += pct;
+            sum.cards = sum.cards.saturating_add(1);
+        }
+        // For a single card `gpu_max_pct` says it all.
+        self.gpu_total = self.gpu_total.filter(|l| l.cards > 1);
+    }
+
+    /// Load over all cards. An agent that does not send the total yet counts
+    /// as one card with the load of its busiest.
+    pub fn gpu_load(&self) -> Option<GpuLoad> {
+        self.gpu_total.or(self.gpu_max_pct.map(|total_pct| GpuLoad {
+            total_pct,
+            cards: 1,
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostSummary {
     pub timestamp_unix_ms: u64,
@@ -85,7 +133,12 @@ pub struct HostSummary {
     pub cpu_total_pct: f32,
     pub mem_used_bytes: u64,
     pub swap_used_bytes: u64,
+    /// Load of the busiest GPU.
     pub gpu_max_pct: Option<f32>,
+    /// Set for hosts with several GPUs only; read it with
+    /// [`HostSummary::gpu_load`]. Sent in a separate extension.
+    #[serde(skip)]
+    pub gpu_total: Option<GpuLoad>,
     /// GPU memory in use and available, summed over the GPUs that report
     /// both: dedicated VRAM when any GPU has it, otherwise (Windows) the
     /// integrated GPU's carve-out plus the shared system memory it may use,

@@ -92,7 +92,7 @@ impl Metric {
             Metric::Ram => mem_total
                 .filter(|t| *t > 0)
                 .map(|t| s.mem_used_bytes as f32 / t as f32 * 100.0),
-            Metric::Gpu => s.gpu_max_pct,
+            Metric::Gpu => s.gpu_load().map(|l| l.total_pct),
             Metric::GpuMem => gpu_mem(s).map(|(u, t)| u as f32 / t as f32 * 100.0),
             Metric::Net => Some((s.net_rx_bps + s.net_tx_bps) as f32),
             Metric::Disk => Some((s.disk_read_bps + s.disk_write_bps) as f32),
@@ -304,7 +304,14 @@ fn build_trace(
         }
     }
     flush(&mut raw, &mut bucket, lo, hi);
-    let scale = if metric.is_pct() {
+    let scale = if metric == Metric::Gpu {
+        // 100% for each card.
+        samples
+            .iter()
+            .filter_map(|s| s.gpu_load())
+            .map(|l| l.full_pct())
+            .fold(100.0, f32::max)
+    } else if metric.is_pct() {
         100.0
     } else {
         peak.unwrap_or(0.0).max(1.0) * 1.08
@@ -799,14 +806,13 @@ fn paint_history_row(
             .map(|tot| ufmt::cap_pair_short(s.mem_used_bytes, tot))
             .unwrap_or_default(),
         Metric::Gpu => {
-            let un = d.and_then(|d| {
-                d.gpus
-                    .iter()
-                    .filter_map(|g| g.unattributed_util_pct)
-                    .max_by(|a, b| a.total_cmp(b))
+            // Added up like the load above it.
+            let un: f32 = d.map_or(0.0, |d| {
+                d.gpus.iter().filter_map(|g| g.unattributed_util_pct).sum()
             });
-            match un {
-                Some(u) if u >= 1.0 => format!("unattr. {}", ufmt::pct(u)),
+            match s.gpu_load() {
+                _ if un >= 1.0 => format!("unattr. {}", ufmt::pct(un)),
+                Some(l) if l.cards > 1 => format!("{} cards", l.cards),
                 _ => busiest_gpu.map(|g| short_gpu(&g.name)).unwrap_or_default(),
             }
         }
@@ -1250,6 +1256,24 @@ mod tests {
         assert!(pts.windows(2).all(|w| w[0][0] <= w[1][0]), "chronological");
         assert_eq!(tr.peak, Some(99.0));
         assert!(pts.iter().any(|p| (p[1] - 0.99).abs() < 1e-4), "spike kept");
+    }
+
+    #[test]
+    fn gpu_trace_leaves_room_for_every_card() {
+        let sample = |ts, cards: &[f32]| {
+            let mut s = s(ts, 0.0);
+            s.set_gpu_load(cards.iter().copied().map(Some));
+            s
+        };
+        let v = [sample(0, &[50.0, 100.0]), sample(1000, &[100.0, 100.0])];
+        let refs: Vec<&HostSummary> = v.iter().collect();
+        let tr = build_trace(&refs, Metric::Gpu, None, 0, 2000, 64, 3000);
+        assert_eq!((tr.scale, tr.peak), (200.0, Some(200.0)));
+        let y: Vec<f32> = tr.pts.iter().flatten().map(|p| p[1]).collect();
+        assert_eq!(y, [0.75, 1.0]);
+        let one = [sample(0, &[50.0])];
+        let tr = build_trace(&[&one[0]], Metric::Gpu, None, 0, 2000, 64, 3000);
+        assert_eq!(tr.scale, 100.0);
     }
 
     #[test]

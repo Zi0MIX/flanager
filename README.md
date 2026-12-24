@@ -76,7 +76,8 @@ Configuration templates live in [`examples/`](examples/):
 ## Using the desktop app
 
 - **Hosts & Fleet**: the sidebar shows CPU, RAM, GPU, and GPU memory for every
-  host; widen it for network, disk, and uptime. Press `F1` to open the sortable
+  host; widen it for network, disk, and uptime. GPU load adds up over a host's
+  cards, so two saturated cards read 200%. Press `F1` to open the sortable
   Fleet table. Guest agents tagged `wsl`, `vm`, or `docker` nest under their
   parent when listed in `linked_guests` (or automatically under the local host
   when their first endpoint is loopback).

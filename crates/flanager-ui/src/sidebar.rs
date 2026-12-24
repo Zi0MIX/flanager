@@ -210,13 +210,19 @@ fn paint_row(ui: &Ui, rect: Rect, r: &HostRow, selected: bool, hovered: bool, gu
         );
         return;
     };
-    let cells: [(Option<f32>, egui::Color32, Option<Severity>); 4] = [
-        (Some(s.cpu_total_pct), t.cpu, None),
-        (r.ram_pct(), t.ram, r.ram_level),
-        (s.gpu_max_pct, t.gpu, None),
-        (r.gpu_mem_pct(), t.gpu_mem, r.gpu_mem_level),
+    // Each reading with the value that fills its meter.
+    let cells: [(Option<f32>, f32, egui::Color32, Option<Severity>); 4] = [
+        (Some(s.cpu_total_pct), 100.0, t.cpu, None),
+        (r.ram_pct(), 100.0, t.ram, r.ram_level),
+        (
+            s.gpu_load().map(|l| l.total_pct),
+            s.gpu_load().map_or(100.0, |l| l.full_pct()),
+            t.gpu,
+            None,
+        ),
+        (r.gpu_mem_pct(), 100.0, t.gpu_mem, r.gpu_mem_level),
     ];
-    for (i, (v, hue, level)) in cells.into_iter().enumerate() {
+    for (i, (v, full, hue, level)) in cells.into_iter().enumerate() {
         let cw = x[i + 1] - x[i] - 8.0;
         match v {
             Some(v) => {
@@ -231,8 +237,9 @@ fn paint_row(ui: &Ui, rect: Rect, r: &HostRow, selected: bool, hovered: bool, gu
                     cw,
                 );
                 let meter = Rect::from_min_size(Pos2::new(x[i], top + 45.0), Vec2::new(cw, 2.0));
-                let fill = level.map_or_else(|| load_shade(hue, v), severity_color);
-                paint_meter(p, meter, v / 100.0, fill);
+                let frac = v / full;
+                let fill = level.map_or_else(|| load_shade(hue, frac * 100.0), severity_color);
+                paint_meter(p, meter, frac, fill);
             }
             None => {
                 paint_text(
@@ -288,8 +295,16 @@ fn host_tooltip(ui: &mut Ui, r: &HostRow) {
                 )
             ),
         ];
-        if let Some(g) = s.gpu_max_pct {
-            lines.push(format!("GPU      {}", ufmt::pct(g)));
+        if let Some(l) = s.gpu_load() {
+            let mut line = format!("GPU      {}", ufmt::pct(l.total_pct));
+            if l.cards > 1 {
+                line.push_str(&format!(
+                    " of {} ({} cards)",
+                    ufmt::pct(l.full_pct()),
+                    l.cards
+                ));
+            }
+            lines.push(line);
         }
         if let Some((u, tot)) = r.gpu_mem() {
             lines.push(format!("GPU mem  {}", ufmt::cap_pair(u, tot)));
@@ -311,5 +326,69 @@ fn host_tooltip(ui: &mut Ui, r: &HostRow) {
     }
     if !r.tags.is_empty() {
         ui.label(RichText::new(r.tags.join(" · ")).color(t.faint).small());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flanager_proto::types::HostSummary;
+
+    /// The GPU reading of a host and the filled share of its meter.
+    fn gpu_cell(cards: &[f32]) -> (String, f32) {
+        let mut latest = HostSummary::default();
+        latest.set_gpu_load(cards.iter().copied().map(Some));
+        let mut row = crate::fleet_table::tests::row(0, None);
+        row.latest = Some(latest);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, flanager_proto::config::Theme::Dark);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 200.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    host_list(ui, std::slice::from_ref(&row), None, false);
+                });
+            },
+        );
+        let shapes: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
+        let text = shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text().ends_with('%') && t.galley.text() != "0%" => {
+                Some((t.galley.text().to_owned(), t.pos.x))
+            }
+            _ => None,
+        });
+        let (text, x) = text.expect("GPU reading");
+        // The meter's track, then its fill, start below the reading.
+        let bars: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.rect.height() == 2.0 && (r.rect.left() - x).abs() < 1.0 =>
+                {
+                    Some(r.rect.width())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 2, "track and fill");
+        (text, bars[1] / bars[0])
+    }
+
+    #[test]
+    fn gpu_load_adds_up_over_cards() {
+        for (cards, text, fill) in [
+            (&[100.0][..], "100%", 1.0),
+            (&[50.0, 100.0], "150%", 0.75),
+            (&[100.0, 100.0], "200%", 1.0),
+            (&[100.0, 100.0, 100.0], "300%", 1.0),
+        ] {
+            let (shown, frac) = gpu_cell(cards);
+            assert_eq!(shown, text);
+            assert!((frac - fill).abs() < 0.01, "{text}: {frac}");
+        }
     }
 }

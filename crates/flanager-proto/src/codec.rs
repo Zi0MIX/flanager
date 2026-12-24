@@ -13,6 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::msg::{ClientMsg, ServerMsg};
+use crate::types::GpuLoad;
 
 /// Maximum frame size (flags + payload): 4 MiB.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -100,6 +101,8 @@ const LINUX_CPU_V1: &[u8] = b"LC01";
 const SENSOR_IDS: &[u8] = b"RS01";
 const UPDATE_V1: &[u8] = b"UP01";
 const ADDRESSES_V1: &[u8] = b"AD01";
+/// Per sample: total load (`f32`) and number of cards (`u8`, 0 for none).
+const GPU_LOAD_V1: &[u8] = b"GL01";
 
 pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
     let mut bytes = postcard::to_stdvec(msg)?;
@@ -141,6 +144,16 @@ pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
         bytes.extend_from_slice(SENSOR_IDS);
         for sample in samples {
             bytes.extend_from_slice(&sample.ryzen_sample_id.unwrap_or(0).to_le_bytes());
+        }
+    }
+    if samples.iter().any(|s| s.gpu_total.is_some()) {
+        bytes.extend_from_slice(GPU_LOAD_V1);
+        for sample in samples {
+            let (total, cards) = sample
+                .gpu_total
+                .map_or((0.0, 0), |l| (l.total_pct, l.cards));
+            bytes.extend_from_slice(&total.to_le_bytes());
+            bytes.push(cards);
         }
     }
     frame_bytes(&bytes, msg.compressible())
@@ -203,25 +216,42 @@ pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, C
         d.linux_cpu = Some(stats);
         tail = rest;
     }
-    if let Some(ids) = tail.strip_prefix(SENSOR_IDS) {
-        let samples = match &mut msg {
-            ServerMsg::Detail(d) => std::slice::from_mut(&mut d.summary),
-            ServerMsg::Summary(s) => std::slice::from_mut(s),
-            ServerMsg::History { samples } => samples.as_mut_slice(),
-            _ => &mut [],
-        };
+    let samples = match &mut msg {
+        ServerMsg::Detail(d) => std::slice::from_mut(&mut d.summary),
+        ServerMsg::Summary(s) => std::slice::from_mut(s),
+        ServerMsg::History { samples } => samples.as_mut_slice(),
+        _ => &mut [],
+    };
+    if let Some(rest) = tail.strip_prefix(SENSOR_IDS) {
         // One fixed-width ID per base sample. Never allocate from a second,
         // peer-controlled count. Zero denotes a legacy or unavailable sensor.
-        let (ids, _) = ids.as_chunks::<8>();
-        if ids.len() < samples.len() {
-            return Err(postcard::Error::DeserializeUnexpectedEnd.into());
-        }
+        let (ids, rest) = per_sample::<8>(rest, samples.len())?;
         for (sample, bytes) in samples.iter_mut().zip(ids) {
             let id = u64::from_le_bytes(*bytes);
             sample.ryzen_sample_id = (id != 0).then_some(id);
         }
+        tail = rest;
+    }
+    if let Some(rest) = tail.strip_prefix(GPU_LOAD_V1) {
+        let (loads, _) = per_sample::<5>(rest, samples.len())?;
+        for (sample, [a, b, c, d, cards]) in samples.iter_mut().zip(loads) {
+            let total_pct = f32::from_le_bytes([*a, *b, *c, *d]);
+            sample.gpu_total = (*cards > 0 && total_pct.is_finite()).then_some(GpuLoad {
+                total_pct,
+                cards: *cards,
+            });
+        }
     }
     Ok(msg)
+}
+
+/// Split off one `N`-byte record for each of `n` samples.
+fn per_sample<const N: usize>(bytes: &[u8], n: usize) -> Result<(&[[u8; N]], &[u8]), CodecError> {
+    let (records, rest) = n
+        .checked_mul(N)
+        .and_then(|len| bytes.split_at_checked(len))
+        .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
+    Ok((records.as_chunks::<N>().0, rest))
 }
 
 fn decompress_limited(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
@@ -419,6 +449,55 @@ mod tests {
             let frame = encode_server(&msg).unwrap();
             assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
         }
+    }
+
+    #[tokio::test]
+    async fn gpu_load_adds_up_and_is_optional() {
+        let sample = |id, cards: &[Option<f32>]| {
+            let mut s = HostSummary {
+                ryzen_sample_id: id,
+                ..Default::default()
+            };
+            s.set_gpu_load(cards.iter().copied());
+            s
+        };
+        let two = sample(Some(7), &[Some(50.0), None, Some(100.0)]);
+        assert_eq!(two.gpu_max_pct, Some(100.0));
+        let load = two.gpu_load().unwrap();
+        assert_eq!((load.total_pct, load.cards), (150.0, 2));
+        assert_eq!((load.full_pct(), load.share_pct()), (200.0, 75.0));
+        let one = sample(None, &[Some(40.0)]);
+        assert_eq!(one.gpu_load().unwrap().total_pct, 40.0);
+        assert_eq!(one.gpu_load().unwrap().full_pct(), 100.0);
+        assert_eq!(sample(None, &[None]).gpu_load(), None);
+
+        let mut detail = sample_detail(0);
+        detail.summary = two.clone();
+        let mut history = vec![two.clone(); 100];
+        history[3] = one.clone();
+        for msg in [
+            ServerMsg::Summary(two),
+            ServerMsg::Summary(sample(None, &[Some(1.0), Some(2.0)])),
+            ServerMsg::Summary(one),
+            ServerMsg::Detail(detail),
+            ServerMsg::History { samples: history },
+        ] {
+            let frame = encode_server(&msg).unwrap();
+            // An older viewer reads the message and ignores the total.
+            decode_payload::<ServerMsg>(frame[4], &frame[5..]).unwrap();
+            assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_gpu_load_is_refused() {
+        let mut s = HostSummary::default();
+        s.set_gpu_load([Some(1.0), Some(2.0)]);
+        let mut frame = encode_server(&ServerMsg::Summary(s)).unwrap();
+        frame.pop();
+        let len = frame.len() as u32 - 4;
+        frame[..4].copy_from_slice(&len.to_le_bytes());
+        assert!(read_server(&mut frame.as_slice()).await.is_err());
     }
 
     fn sample_detail(processes: usize) -> HostDetail {

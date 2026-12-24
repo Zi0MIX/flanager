@@ -135,6 +135,7 @@ impl SystemCollector {
             mem_used_bytes: self.sys.used_memory(),
             swap_used_bytes: self.sys.used_swap(),
             gpu_max_pct: None,
+            gpu_total: None,
             gpu_vram_used_bytes: None,
             gpu_vram_total_bytes: None,
             cpu_temp_c: None,

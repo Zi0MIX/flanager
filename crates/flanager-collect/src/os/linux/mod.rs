@@ -192,17 +192,13 @@ impl OsProvider {
         self.read_temps(hwmon::Ask::Cpu, ANSWER_WAIT);
         s.cpu_temp_c = self.temps.cpu;
         self.read_drm(gpu::Ask::Summary, ANSWER_WAIT);
-        let drm = self
-            .gpus
-            .cards
-            .iter()
-            .filter_map(|c| c.util_pct)
-            .reduce(f32::max);
-        let nv = self.nvml_background_util();
-        s.gpu_max_pct = match (drm, nv) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        self.poll_nvml_background();
+        s.set_gpu_load(
+            self.nvml_util
+                .iter()
+                .copied()
+                .chain(self.drm_cards().map(|c| c.util_pct)),
+        );
         let nvml_vram = self
             .nvml_vram
             .iter()
@@ -325,12 +321,9 @@ impl OsProvider {
                 d.gpus.extend(drm.gpus.iter().cloned());
             }
         }
-        d.summary.gpu_max_pct = d
-            .gpus
-            .iter()
-            .filter_map(|g| g.util_pct)
-            .reduce(f32::max)
-            .or(d.summary.gpu_max_pct);
+        if d.gpus.iter().any(|g| g.util_pct.is_some()) {
+            d.summary.set_gpu_load(d.gpus.iter().map(|g| g.util_pct));
+        }
         let (used, total) = vram_totals(
             d.gpus
                 .iter()
@@ -346,11 +339,10 @@ impl OsProvider {
 }
 
 impl OsProvider {
-    /// Maximum NVML utilization for the summary tier, honoring runtime PM:
-    /// suspended devices count as idle (keeping their last VRAM reading) and
-    /// power-managed ones are read only occasionally. Also refreshes
-    /// `nvml_vram`.
-    fn nvml_background_util(&mut self) -> Option<f32> {
+    /// Refresh `nvml_util` and `nvml_vram` for the summary tier, honoring
+    /// runtime PM: suspended devices count as idle (keeping their last VRAM
+    /// reading) and power-managed ones are read only occasionally.
+    fn poll_nvml_background(&mut self) {
         let now = Instant::now();
         let mut due = Vec::new();
         for (i, pm) in self.nvml_pm.iter_mut().enumerate() {
@@ -367,7 +359,6 @@ impl OsProvider {
                 self.nvml_vram[i] = q.memory;
             }
         }
-        self.nvml_util.iter().flatten().copied().reduce(f32::max)
     }
 }
 
