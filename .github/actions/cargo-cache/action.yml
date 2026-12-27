@@ -1,0 +1,28 @@
+name: cargo-cache
+description: Restore and save Cargo's downloads and the compiled dependencies
+
+inputs:
+  name:
+    description: Prefix of the cache key; one per job that compiles differently
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # On Windows runners the disk of the home directory is much slower than the
+    # one of the workspace, and Cargo unpacks every dependency there first.
+    - id: rust
+      shell: bash
+      run: |
+        echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+        echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
+    # Without an exact match, the newest cache for the same Rust is a good
+    # start: raising our version or one dependency leaves the rest compiled.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/cargo/registry/index
+          ${{ runner.temp }}/cargo/registry/cache
+          target
+        key: ${{ inputs.name }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+        restore-keys: ${{ inputs.name }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-

@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[lib]
+# There are no doc tests, and looking for them takes CI several seconds.
+doctest = false
+
 [features]
 default = []
 # HTTPS client for viewers. Agents never download: a viewer sends them the
