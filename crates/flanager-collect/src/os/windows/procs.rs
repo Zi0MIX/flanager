@@ -641,8 +641,11 @@ mod tests {
         }
         assert!(checked > 0);
         // An ordinary process passes them.
-        let mut child = std::process::Command::new("cmd")
-            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+        // Started directly: a shell's child would outlive it and keep the
+        // output of the test run open.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -672,22 +675,6 @@ mod tests {
         let r = pid_is_critical(wininit);
         eprintln!("wininit ({wininit}) critical: {r:?}");
         assert!(r != Some(false), "wininit reported as not critical");
-        for name in [
-            "lsass.exe",
-            "csrss.exe",
-            "services.exe",
-            "smss.exe",
-            "explorer.exe",
-        ] {
-            for p in sys
-                .processes()
-                .values()
-                .filter(|p| p.name().eq_ignore_ascii_case(name))
-            {
-                let pid = p.pid().as_u32();
-                eprintln!("{name} ({pid}) critical: {:?}", pid_is_critical(pid));
-            }
-        }
     }
 
     #[test]

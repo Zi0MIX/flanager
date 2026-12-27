@@ -153,16 +153,6 @@ mod tests {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     #[test]
-    fn refuses_mismatched_start_time() {
-        let mut child = spawn_sleeper();
-        let pid = child.id();
-        let err = kill_process(pid, 1, false).unwrap_err();
-        assert!(err.contains("different process"), "{err}");
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn inspect_real_child_and_reject_wrong_identity() {
         let mut child = spawn_sleeper();

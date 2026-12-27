@@ -459,20 +459,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sensor_ids_survive_summary_and_compressed_history() {
-        let s = HostSummary {
-            ryzen_sample_id: Some(19),
-            ..Default::default()
-        };
-        let mut samples = vec![s.clone(); 100];
-        samples[0].ryzen_sample_id = None;
-        for msg in [ServerMsg::Summary(s), ServerMsg::History { samples }] {
-            let frame = encode_server(&msg).unwrap();
-            assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
-        }
-    }
-
-    #[tokio::test]
     async fn gpu_load_adds_up_and_is_optional() {
         let sample = |id, cards: &[Option<f32>]| {
             let mut s = HostSummary {

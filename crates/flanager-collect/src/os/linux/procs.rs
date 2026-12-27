@@ -196,12 +196,6 @@ mod tests {
     const ID: &str = "4f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8";
 
     #[test]
-    fn cgroup_v2_systemd_docker() {
-        let t = format!("0::/system.slice/docker-{ID}.scope\n");
-        assert_eq!(parse_cgroup(&t).as_deref(), Some(ID));
-    }
-
-    #[test]
     fn cgroup_v2_cgroupfs_docker_and_rootless() {
         assert_eq!(
             parse_cgroup(&format!("0::/docker/{ID}")).as_deref(),

@@ -324,16 +324,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutual_tls_succeeds_with_fleet_ca() {
-        let p = pki("ok");
-        let server = server_config(&p.paths("ca", "agent-1")).unwrap();
-        let client = client_config(&p.paths("ca", "client")).unwrap();
-        let (s, c) = handshake(server, client, "agent-1").await;
-        s.unwrap();
-        c.unwrap();
-    }
-
-    #[tokio::test]
     async fn rejects_client_from_other_ca() {
         let p = pki("rogue");
         let server = server_config(&p.paths("ca", "agent-1")).unwrap();

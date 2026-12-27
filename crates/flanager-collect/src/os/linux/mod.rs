@@ -628,7 +628,7 @@ mod tests {
         assert!(c.count().unwrap() > 0);
         assert!(c.count().unwrap() > 0);
         assert_eq!(link_up("lo"), Some(true));
-        assert_eq!(link_up("../etc"), None);
+        assert_eq!(link_up("../net/lo"), None);
         assert_eq!(link_up("definitely-not-an-iface"), None);
     }
 }
