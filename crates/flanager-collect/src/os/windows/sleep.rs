@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_CLASS, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW,
-    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL,
-    CM_Locate_DevNodeW, CR_SUCCESS,
+    CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, DN_STARTED,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_PowerData, DEVPROPTYPE,
@@ -134,11 +134,20 @@ impl Device {
 
     /// Whether the device is in a low-power state: "Current power state" in
     /// Device Manager. The Plug and Play manager keeps track of it, so this
-    /// touches neither the device nor its driver.
+    /// touches neither the device nor its driver. Unknown while no driver
+    /// runs it: one that restarts turns its card off as well, but a card that
+    /// sleeps stays started.
     pub fn powered_down(self) -> Option<bool> {
         // CM_POWER_DATA: its size, then PD_MostRecentPowerState.
         let data: [u32; 14] = self.property(&DEVPKEY_Device_PowerData)?;
-        is_low_power(data[1])
+        is_low_power(data[1]).filter(|_| self.started())
+    }
+
+    fn started(self) -> bool {
+        let (mut status, mut problem) = Default::default();
+        // SAFETY: out pointers to locals.
+        let done = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, self.0, 0) };
+        done == CR_SUCCESS && status.contains(DN_STARTED)
     }
 
     fn number(self, key: &DEVPROPKEY) -> Option<u32> {

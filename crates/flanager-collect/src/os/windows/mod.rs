@@ -312,7 +312,8 @@ impl OsProvider {
             let (what, since) = c.frozen.map(|t| (c.name.clone(), t)).or(sensors)?;
             Some(crate::gpu::silent_note(&what, since))
         }));
-        d.notes.extend(cards.iter().filter_map(|c| match c.access {
+        let answering = cards.iter().filter(|c| c.frozen.is_none());
+        d.notes.extend(answering.filter_map(|c| match c.access {
             Access::Open => None,
             Access::Down => Some(crate::gpu::asleep_note(&c.name)),
             Access::Resting if c.cuda_unknown => None,

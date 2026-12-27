@@ -187,10 +187,13 @@ impl Cards {
                 let (vram_used, vram_total) = a.vram(Some(&pdh));
                 let (temp_c, power_pct) = if tier == Tier::Detail && s.access == Access::Open {
                     let answer = s.sensors.ask(a.luid, SENSOR_WAIT);
-                    s.sensors_silent = match answer {
-                        Some(_) => None,
-                        None => s.sensors_silent.or(Some(now)),
+                    // A driver that is being stopped answers without values.
+                    let lost = match answer {
+                        Some((None, None)) => had_sensors(&self.last, s.pci),
+                        Some(_) => false,
+                        None => true,
                     };
+                    s.sensors_silent = lost.then(|| s.sensors_silent.unwrap_or(now));
                     answer.unwrap_or_default()
                 } else {
                     (None, None)
@@ -235,18 +238,10 @@ impl Cards {
         let laptop = self.has_battery && self.slots.iter().any(|s| s.adapter.is_integrated());
         for s in self.slots.iter_mut().filter(|s| !s.adapter.is_integrated()) {
             let known = pdh.device_util.get(&s.adapter.luid).copied();
-            let down = s
-                .device
-                .and_then(Device::powered_down)
-                // A restarting driver also turns its card off, but there the
-                // counters are gone and the last readings are to be kept. On
-                // a laptop it may as well be asleep, also while the integrated
-                // GPU that makes it one is missing.
-                .filter(|down| !down || self.has_battery || known.is_some());
             s.access = s.rest.access(
                 now,
                 laptop,
-                down,
+                s.device.and_then(Device::powered_down),
                 known.is_some_and(|u| u > 0.0),
                 vram_in_use(pdh, &s.adapter),
             );
@@ -424,6 +419,12 @@ fn awake(slots: &[Slot]) -> Awake {
             .filter(|&i| nvidia[i].1 == Access::Open)
             .collect(),
     }
+}
+
+/// Whether the card at this address still shows a temperature or its power.
+fn had_sensors(last: &[Card], pci: Option<PciAddress>) -> bool {
+    last.iter()
+        .any(|c| pci.is_some() && c.pci == pci && (c.temp_c.is_some() || c.power_watts.is_some()))
 }
 
 /// Memory of its own that a card has in use, according to Windows.
@@ -642,6 +643,14 @@ mod tests {
             let cards = hold(cards.clone(), vec![hanging(32.0)], tier, t + HOLD);
             assert_eq!((cards[0].util_pct, cards[0].temp_c), (Some(32.0), None));
         }
+    }
+
+    #[test]
+    fn only_a_card_that_showed_sensors_can_lose_them() {
+        let last = [live("A", 1, 10, 30.0), card("B", 2, 20)];
+        assert!(had_sensors(&last, Some((1, 0, 0))));
+        assert!(!had_sensors(&last, Some((2, 0, 0))));
+        assert!(!had_sensors(&last, None));
     }
 
     #[test]
