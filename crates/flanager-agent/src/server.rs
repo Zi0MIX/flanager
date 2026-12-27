@@ -212,6 +212,11 @@ impl AgentCore {
     }
 
     pub fn stop(&mut self) {
+        self.stop_within(SAMPLER_JOIN_WAIT);
+    }
+
+    /// Stop, but give a sampler stuck in a system call only `wait` to end.
+    pub fn stop_within(&mut self, wait: Duration) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.notify();
         if let Some(h) = self.watchdog.take() {
@@ -219,8 +224,7 @@ impl AgentCore {
             let _ = h.join();
         }
         if let Some(h) = self.sampler.take() {
-            // A sampler stuck in a system call must not hold up shutdown.
-            let give_up = Instant::now() + SAMPLER_JOIN_WAIT;
+            let give_up = Instant::now() + wait;
             while !h.is_finished() && Instant::now() < give_up {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -268,16 +272,27 @@ impl Watchdog {
     }
 }
 
+/// Wait for a whole `tick`; `false` as soon as `stop` is set and the thread
+/// unparked. `park_timeout` may return early, and on a busy Windows machine
+/// often does: taken for ticks, such returns end a healthy agent within seconds.
+fn wait_tick(stop: &AtomicBool, tick: Duration) -> bool {
+    let started = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let left = tick.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::park_timeout(left);
+    }
+    false
+}
+
 fn watchdog_loop(shared: &Shared) {
     let mut dog = Watchdog {
         last: shared.progress.load(Ordering::Relaxed),
         stuck: 0,
     };
-    loop {
-        std::thread::park_timeout(WATCHDOG_TICK);
-        if shared.stop.load(Ordering::SeqCst) {
-            return;
-        }
+    while wait_tick(&shared.stop, WATCHDOG_TICK) {
         match dog.check(shared.progress.load(Ordering::Relaxed)) {
             Watch::Fine => {}
             Watch::Warn => warn!(
@@ -1042,6 +1057,21 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_wakeups_are_not_watchdog_ticks() {
+        let tick = Duration::from_millis(200);
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            assert!(wait_tick(&AtomicBool::new(false), tick));
+            started.elapsed()
+        });
+        while !waiter.is_finished() {
+            waiter.thread().unpark();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(waiter.join().unwrap() >= tick);
+    }
 
     #[test]
     fn watchdog_warns_then_exits_and_notices_recovery() {
