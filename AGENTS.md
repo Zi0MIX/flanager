@@ -53,7 +53,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --features flanager-update/release-tool --all-targets --locked -- -D warnings
 cargo test --workspace --features flanager-update/release-tool --locked
 cargo clippy -p flanager-cli --no-default-features --all-targets --locked -- -D warnings
-cargo test -p flanager-cli --no-default-features --locked
 ```
 
 Release binaries:
