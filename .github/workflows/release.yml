@@ -91,6 +91,9 @@ jobs:
         with:
           name: test
       - run: cargo test --workspace --features flanager-update/release-tool --locked
+        env:
+          # Most tests wait for a timer or a connection, not for the processor.
+          RUST_TEST_THREADS: 8
 
   windows:
     needs: version

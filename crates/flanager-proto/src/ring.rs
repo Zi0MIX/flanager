@@ -38,13 +38,6 @@ impl HistoryRing {
         self.buf.push_back(sample);
     }
 
-    /// Replace the contents with `samples`, keeping only the newest `cap`.
-    pub fn replace(&mut self, samples: Vec<HostSummary>) {
-        self.buf.clear();
-        let skip = samples.len().saturating_sub(self.cap);
-        self.buf.extend(samples.into_iter().skip(skip));
-    }
-
     /// The newest `n` samples, oldest first.
     pub fn last_n(&self, n: usize) -> Vec<HostSummary> {
         let skip = self.buf.len().saturating_sub(n);
@@ -82,13 +75,5 @@ mod tests {
         let last: Vec<_> = r.last_n(2).iter().map(|x| x.timestamp_unix_ms).collect();
         assert_eq!(last, vec![3, 4]);
         assert_eq!(r.last_n(10).len(), 3);
-    }
-
-    #[test]
-    fn replace_keeps_newest() {
-        let mut r = HistoryRing::new(2);
-        r.replace((0..5).map(s).collect());
-        let ts: Vec<_> = r.iter().map(|x| x.timestamp_unix_ms).collect();
-        assert_eq!(ts, vec![3, 4]);
     }
 }

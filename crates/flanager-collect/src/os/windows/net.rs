@@ -343,7 +343,7 @@ mod tests {
             true,
             "Wi-Fi-WFP Native MAC Layer LightWeight Filter-0000"
         ));
-        assert!(!counts_in_totals(false, false, "vEthernet (WSL)"));
+        assert!(!counts_in_totals(true, false, "vEthernet (WSL)"));
     }
 
     #[test]

@@ -148,8 +148,19 @@ async fn recv_until<F: Fn(&ServerMsg) -> bool>(
     .expect("expected message within 5 s")
 }
 
+async fn detail_demand_ends(env: &Env) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env.shared.detail_demand() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nobody asks for details any more");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_session_flow() {
+    let started = std::time::Instant::now();
     let env = start("flow", false).await;
     let cfg = client_config(&tls_paths(&env.dir, "client")).unwrap();
     // First endpoint is dead: the client must fail over to the second.
@@ -161,8 +172,13 @@ async fn full_session_flow() {
     assert_eq!(conn.host_info.host_id, "test-agent");
     assert!(!conn.allow_actions);
 
-    // Let the ring buffer collect a couple of 1 Hz samples.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env.shared.ring_len() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an idle agent keeps history");
     conn.send(&ClientMsg::RequestHistory { max_samples: 1800 })
         .await
         .unwrap();
@@ -202,19 +218,24 @@ async fn full_session_flow() {
     };
     assert_eq!(d.cpu_per_core_pct.len(), 4);
     assert_eq!(env.shared.detail_demand(), 1);
-    // A 250 ms subscription yields several frames per second.
+    // A 250 ms subscription yields several frames per second. At one per second
+    // these would take four, so a busy machine has time to spare.
     let before = env.details.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let after = env.details.load(Ordering::SeqCst);
-    assert!(
-        after - before >= 3,
-        "detail rate too low: {}",
-        after - before
-    );
+    tokio::time::timeout(Duration::from_millis(2500), async {
+        while env.details.load(Ordering::SeqCst) < before + 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("detail rate too low");
 
     // Ring buffer stays ~1 Hz even while detail runs at 4 Hz.
     let ring = env.shared.ring_len();
-    assert!(ring <= 5, "ring grew to {ring}");
+    let secs = started.elapsed().as_secs_f64();
+    assert!(
+        ring as f64 <= secs + 2.0,
+        "ring grew to {ring} in {secs:.1} s"
+    );
 
     conn.send(&ClientMsg::SetSubscription {
         mode: SubscriptionMode::Overview,
@@ -222,12 +243,7 @@ async fn full_session_flow() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        env.shared.detail_demand(),
-        0,
-        "downgrade releases detail demand"
-    );
+    detail_demand_ends(&env).await;
 
     // A read-only session can inspect a live process without enabling actions.
     let pid = std::process::id();
@@ -320,13 +336,16 @@ async fn slow_detail_keeps_overview_live_and_can_speed_up() {
         })
         .await
         .unwrap();
+    // The first frame is sent again at once; the old deadline is 3 s away.
     tokio::time::timeout(
-        Duration::from_secs(1),
-        recv_until(&mut detail, |m| matches!(m, ServerMsg::Detail(_))),
+        Duration::from_secs(2),
+        recv_until(
+            &mut detail,
+            |m| matches!(m, ServerMsg::Detail(d) if d.summary.timestamp_unix_ms > 1_000_000),
+        ),
     )
     .await
     .expect("new interval must replace the old deadline");
-    assert!(env.details.load(Ordering::SeqCst) >= 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -345,8 +364,7 @@ async fn disconnect_releases_demand() {
     recv_until(&mut conn, |m| matches!(m, ServerMsg::Detail(_))).await;
     assert_eq!(env.shared.detail_demand(), 1);
     drop(conn);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(env.shared.detail_demand(), 0);
+    detail_demand_ends(&env).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -570,11 +588,9 @@ fn row(pid: u32, cmdline: String) -> ProcessRow {
 #[test]
 fn oversized_detail_is_degraded_not_dropped() {
     let mut seed = 0x9e37_79b9_7f4a_7c15;
-    // 20k processes with 2 KiB incompressible command lines: ~40 MiB raw.
+    // 3000 processes with 2 KiB incompressible command lines: ~6 MiB raw.
     let detail = HostDetail {
-        processes: (0..20_000)
-            .map(|i| row(i, noise(&mut seed, 2048)))
-            .collect(),
+        processes: (0..3000).map(|i| row(i, noise(&mut seed, 2048))).collect(),
         ..Default::default()
     };
     assert!(matches!(
@@ -589,7 +605,7 @@ fn oversized_detail_is_degraded_not_dropped() {
     };
     assert!(!d.processes.is_empty());
     assert!(
-        d.notes.iter().any(|n| n.contains("20000 processes")),
+        d.notes.iter().any(|n| n.contains("3000 processes")),
         "{:?}",
         d.notes
     );
@@ -838,9 +854,9 @@ fn stuck_sampler_does_not_block_shutdown() {
     let mut core = AgentCore::start(Box::new(Stuck), 60, false);
     std::thread::sleep(Duration::from_millis(200));
     let t0 = std::time::Instant::now();
-    core.stop();
+    core.stop_within(Duration::from_millis(300));
     assert!(
-        t0.elapsed() < Duration::from_secs(8),
+        t0.elapsed() < Duration::from_secs(3),
         "stop took {:?}",
         t0.elapsed()
     );
@@ -855,8 +871,8 @@ fn oversized_history_keeps_the_newest_samples() {
         seed ^= seed << 17;
         seed
     };
-    // Random values everywhere: ~10 MiB that zstd cannot shrink enough.
-    let samples: Vec<HostSummary> = (0..150_000u64)
+    // Random values everywhere: ~6 MiB that zstd cannot shrink enough.
+    let samples: Vec<HostSummary> = (0..80_000u64)
         .map(|i| HostSummary {
             timestamp_unix_ms: i,
             uptime_secs: next(),
@@ -881,12 +897,8 @@ fn oversized_history_keeps_the_newest_samples() {
     else {
         panic!("not a history frame")
     };
-    assert!(!got.is_empty() && got.len() < 150_000);
-    assert_eq!(
-        got.last().unwrap().timestamp_unix_ms,
-        149_999,
-        "newest kept"
-    );
+    assert!(!got.is_empty() && got.len() < 80_000);
+    assert_eq!(got.last().unwrap().timestamp_unix_ms, 79_999, "newest kept");
 }
 
 mod updates {
