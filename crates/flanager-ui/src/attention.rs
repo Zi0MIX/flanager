@@ -48,6 +48,33 @@ pub struct Finding {
     pub severity: Severity,
     pub target: Target,
     pub text: String,
+    /// The same without naming the part, for that part's own heading.
+    pub brief: String,
+}
+
+/// What a part of the host is marked with: how serious, and a few words.
+pub type Mark = (Severity, String);
+
+/// The findings about the parts in `targets` as one mark for their heading,
+/// as serious as the worst of them. Mounts are counted: each has its own
+/// line below the heading.
+pub fn mark(found: &[Finding], targets: &[Target]) -> Option<Mark> {
+    let mine = || found.iter().filter(|f| targets.contains(&f.target));
+    let severity = mine().map(|f| f.severity).max()?;
+    let mounts = mine().filter(|f| f.target == Target::Storage).count();
+    let mut parts: Vec<String> = mine()
+        .filter(|f| f.target != Target::Storage)
+        .map(|f| f.brief.clone())
+        .collect();
+    if mounts > 0 {
+        parts.push(format!("{mounts} nearly full"));
+    }
+    Some((severity, parts.join(" · ")))
+}
+
+/// Findings about the host as a whole, which no part of it can carry.
+pub fn general(found: &[Finding]) -> impl Iterator<Item = &Finding> {
+    found.iter().filter(|f| f.target == Target::Connection)
 }
 
 /// A condition that must hold for a while to count, with hysteresis.
@@ -188,12 +215,14 @@ impl HostWatch {
                 severity: Severity::Bad,
                 target: Target::Ram,
                 text: format!("RAM {:.0}%", self.ram_pct.unwrap_or(0.0)),
+                brief: format!("sustained {:.0}%", self.ram_pct.unwrap_or(0.0)),
             });
         } else if self.ram_warn.active {
             out.push(Finding {
                 severity: Severity::Warn,
                 target: Target::Ram,
                 text: format!("RAM {:.0}%", self.ram_pct.unwrap_or(0.0)),
+                brief: format!("sustained {:.0}%", self.ram_pct.unwrap_or(0.0)),
             });
         }
         if self.gpu_mem.active {
@@ -201,6 +230,7 @@ impl HostWatch {
                 severity: Severity::Warn,
                 target: Target::GpuMem,
                 text: format!("GPU memory {:.0}%", self.gpu_mem_pct.unwrap_or(0.0)),
+                brief: format!("memory {:.0}%", self.gpu_mem_pct.unwrap_or(0.0)),
             });
         }
         if let Some(s) = self.gpu_busy.active_for(ts) {
@@ -208,6 +238,7 @@ impl HostWatch {
                 severity: Severity::Info,
                 target: Target::Gpu,
                 text: format!("GPU busy for {}", crate::ufmt::duration(s)),
+                brief: format!("busy for {}", crate::ufmt::duration(s)),
             });
         }
         if let Some(s) = self.cpu_busy.active_for(ts) {
@@ -215,6 +246,7 @@ impl HostWatch {
                 severity: Severity::Info,
                 target: Target::Cpu,
                 text: format!("CPU busy for {}", crate::ufmt::duration(s)),
+                brief: format!("busy for {}", crate::ufmt::duration(s)),
             });
         }
     }
@@ -235,6 +267,7 @@ pub fn findings(
             severity: Severity::Bad,
             target: Target::Connection,
             text: "Connection refused: TLS, configuration or version".into(),
+            brief: String::new(),
         });
         return out;
     }
@@ -243,6 +276,7 @@ pub fn findings(
             severity: Severity::Warn,
             target: Target::Connection,
             text: format!("No data for {}", crate::ufmt::duration(age)),
+            brief: String::new(),
         });
         // Older readings are not evidence of anything current.
         return out;
@@ -278,6 +312,7 @@ pub fn findings(
                 },
                 target: Target::Storage,
                 text: format!("{path} {p:.0}% full, {} free", crate::ufmt::cap(free)),
+                brief: String::new(),
             });
         }
     }
@@ -367,6 +402,41 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Info);
         assert_eq!(f[0].text, "GPU busy for 40s");
+    }
+
+    #[test]
+    fn a_part_carries_its_own_findings_in_few_words() {
+        let s: Vec<_> = (0..=40)
+            .map(|t| HostSummary {
+                gpu_max_pct: Some(100.0),
+                gpu_vram_used_bytes: Some(95),
+                gpu_vram_total_bytes: Some(100),
+                ..sample(t, 10)
+            })
+            .collect();
+        let d = HostDetail {
+            mounts: [("/a", 99), ("/b", 91), ("/c", 10)]
+                .into_iter()
+                .map(|(path, used)| flanager_proto::MountStats {
+                    mount_point: path.into(),
+                    used_bytes: used,
+                    total_bytes: 100,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let f = findings(&ConnState::Local, Freshness::Live, Some(&run(&s)), Some(&d));
+        assert_eq!(
+            mark(&f, &[Target::Gpu, Target::GpuMem]),
+            Some((Severity::Warn, "memory 95% · busy for 40s".into()))
+        );
+        assert_eq!(
+            mark(&f, &[Target::Storage]),
+            Some((Severity::Bad, "2 nearly full".into()))
+        );
+        assert_eq!(mark(&f, &[Target::Cpu]), None);
+        assert_eq!(general(&f).count(), 0);
     }
 
     #[test]

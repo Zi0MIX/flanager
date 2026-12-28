@@ -398,6 +398,18 @@ pub fn hairline(ui: &mut Ui) {
 /// Heading of a block: a small title over a hairline, with a note at the
 /// right. Painted in one area, which senses clicks when `link` is set.
 pub fn block_title(ui: &mut Ui, title: &str, note: &str, link: bool) -> egui::Response {
+    block_title_marked(ui, title, note, link, None)
+}
+
+/// A heading that also carries what needs attention in its block, beside
+/// the title. The heading is as tall with it as without.
+pub fn block_title_marked(
+    ui: &mut Ui,
+    title: &str,
+    note: &str,
+    link: bool,
+    mark: Option<&crate::attention::Mark>,
+) -> egui::Response {
     let t = tokens();
     let w = ui.available_width();
     let sense = if link { Sense::click() } else { Sense::hover() };
@@ -413,6 +425,11 @@ pub fn block_title(ui: &mut Ui, title: &str, note: &str, link: bool) -> egui::Re
         t.text,
         w,
     );
+    let mut taken = tr.width();
+    if let Some((severity, text)) = mark {
+        let at = Pos2::new(tr.right() + 8.0, rect.center().y - 1.0);
+        taken = paint_pill(p, at, text, severity_color(*severity)).right() - rect.left();
+    }
     let color = if link && resp.hovered() {
         t.accent
     } else {
@@ -425,7 +442,7 @@ pub fn block_title(ui: &mut Ui, title: &str, note: &str, link: bool) -> egui::Re
         note,
         mono_font(10.5),
         color,
-        (w - tr.width() - 10.0).max(1.0),
+        (w - taken - 10.0).max(1.0),
     );
     p.hline(
         rect.x_range(),

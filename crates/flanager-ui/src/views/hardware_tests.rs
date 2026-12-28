@@ -93,7 +93,7 @@ fn frame(
                 ui.add_space(top);
             }
 
-            hardware_tab(ui, state, Some(&d.summary), Some(d), hw);
+            hardware_tab(ui, state, Some(&d.summary), Some(d), &[], hw);
         });
     });
     out.shapes
@@ -194,6 +194,11 @@ fn missing_cpu_sample_preserves_layout_without_retaining_values() {
 /// Every text of the tab for `d`, with where it is drawn, in a window tall
 /// enough to show all of it.
 fn texts(d: &HostDetail, width: f32) -> Vec<(String, egui::Pos2)> {
+    texts_marked(d, width, &[])
+}
+
+/// The same while `found` needs attention.
+fn texts_marked(d: &HostDetail, width: f32, found: &[Finding]) -> Vec<(String, egui::Pos2)> {
     let ctx = context();
     let s = host();
     let mut hw = Hardware::default();
@@ -209,7 +214,7 @@ fn texts(d: &HostDetail, width: f32) -> Vec<(String, egui::Pos2)> {
         };
         out = Some(ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                hardware_tab(ui, &s, Some(&d.summary), Some(d), &mut hw);
+                hardware_tab(ui, &s, Some(&d.summary), Some(d), found, &mut hw);
             });
         }));
     }
@@ -438,4 +443,50 @@ fn fan_clocks_and_power_limit_fill_slots_that_are_always_there() {
             find(&all, &format!("Card {i}"));
         }
     }
+}
+
+#[test]
+fn findings_mark_their_block_and_move_nothing() {
+    let mut d = detail();
+    d.memory.total_bytes = 100;
+    d.memory.used_bytes = 98;
+    d.mounts = vec![flanager_proto::MountStats {
+        mount_point: "/data".into(),
+        used_bytes: 99,
+        total_bytes: 100,
+        ..Default::default()
+    }];
+    let finding = |target, brief: &str| Finding {
+        severity: Severity::Warn,
+        target,
+        text: String::new(),
+        brief: brief.into(),
+    };
+    let found = [
+        finding(Target::Ram, "sustained 98%"),
+        finding(Target::Gpu, "busy for 2m"),
+        finding(Target::Storage, ""),
+    ];
+    // An empty text has no place to compare.
+    let drawn = |all: Vec<(String, egui::Pos2)>| -> Vec<_> {
+        all.into_iter()
+            .filter(|(text, _)| !text.is_empty())
+            .collect()
+    };
+    let calm = drawn(texts(&d, 1360.));
+    let marked = drawn(texts_marked(&d, 1360., &found));
+    let marks = ["sustained 98%", "busy for 2m", "1 nearly full"];
+    for (mark, title) in marks.into_iter().zip(["Memory", "GPU", "Storage"]) {
+        let (at, heading) = (find(&marked, mark), find(&marked, title));
+        assert!(
+            (at.y - heading.y).abs() < 3.,
+            "{mark} is not in its heading"
+        );
+        assert!(at.x > heading.x);
+    }
+    let rest: Vec<_> = marked
+        .into_iter()
+        .filter(|(text, _)| !marks.contains(&text.as_str()))
+        .collect();
+    assert_eq!(rest, calm);
 }

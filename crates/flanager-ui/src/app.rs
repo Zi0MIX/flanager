@@ -866,8 +866,8 @@ impl FlanagerApp {
                     nav.push(Nav::Reconnect);
                 }
                 ui.add_space(6.0);
-            } else if let Some(target) = attention_strip(ui, &found) {
-                follow(target, &mut self.procs, &mut nav);
+            } else {
+                general_findings(ui, &found);
             }
 
             let os = s.info.as_ref().map(|i| i.os_kind);
@@ -972,9 +972,14 @@ impl FlanagerApp {
                     }
                     None => empty_state(ui, &s, "Process data"),
                 },
-                Tab::Hardware => {
-                    views::hardware_tab(ui, &s, latest, detail.as_deref(), &mut self.hardware)
-                }
+                Tab::Hardware => views::hardware_tab(
+                    ui,
+                    &s,
+                    latest,
+                    detail.as_deref(),
+                    &found,
+                    &mut self.hardware,
+                ),
                 Tab::Containers => match &detail {
                     Some(d) => {
                         if let Some((cid, name)) =
@@ -1377,51 +1382,41 @@ fn agent_menu(ui: &mut Ui, s: &HostState, nav: &mut Vec<Nav>) {
     });
 }
 
-/// One line of findings for the selected host. Returns the clicked target.
-fn attention_strip(ui: &mut Ui, found: &[Finding]) -> Option<Target> {
+/// What is wrong with the host as a whole, one finding to a line. What is
+/// about one part of it is marked on that part.
+fn general_findings(ui: &mut Ui, found: &[Finding]) {
     let t = tokens();
-    let first = found.first()?;
-    let mut clicked = None;
-    let color = severity_color(first.severity);
-    let frame = egui::Frame::new()
-        .fill(color.gamma_multiply(0.08))
-        .stroke(Stroke::new(1.0_f32, t.separator))
-        .inner_margin(egui::Margin {
-            left: 10,
-            right: 8,
-            top: 2,
-            bottom: 2,
-        });
-    let r = frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, f) in found.iter().take(3).enumerate() {
-                if i > 0 {
-                    ui.label(dim("·"));
-                }
-                let r = ui
-                    .add(
-                        egui::Label::new(RichText::new(&f.text).color(severity_color(f.severity)))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if r.clicked() {
-                    clicked = Some(f.target);
-                }
-            }
-            if found.len() > 3 {
-                ui.label(dim(format!("+{} more", found.len() - 3)));
-            }
-        });
-    });
-    ui.painter().vline(
-        r.response.rect.left() + 1.0,
-        r.response.rect.y_range(),
-        Stroke::new(2.0_f32, color),
-    );
-    ui.add_space(4.0);
-    clicked
+    let mut any = false;
+    for f in attention::general(found) {
+        any = true;
+        let color = severity_color(f.severity);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 0, color.gamma_multiply(0.08));
+        p.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.separator),
+        );
+        p.vline(
+            rect.left() + 1.0,
+            rect.y_range(),
+            Stroke::new(2.0_f32, color),
+        );
+        crate::widgets::paint_text(
+            p,
+            Pos2::new(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &f.text,
+            crate::widgets::prop_font(12.5),
+            color,
+            rect.width() - 16.0,
+        );
+    }
+    if any {
+        ui.add_space(4.0);
+    }
 }
 
 fn empty_state(ui: &mut Ui, s: &HostState, what: &str) {

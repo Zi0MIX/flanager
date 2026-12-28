@@ -14,13 +14,13 @@ use egui_extras::{Column, TableBuilder};
 
 use flanager_proto::{HostDetail, HostSummary, OsKind, ProcessContext};
 
-use crate::attention::{self, Severity};
+use crate::attention::{self, Finding, Mark, Severity, Target};
 use crate::model::{ConnState, Freshness, HostState};
 use crate::theme::tokens;
 use crate::ufmt;
 use crate::widgets::{
-    Gauge, LINE, Status, block_title, cell_text, dim, gauges, kv_line, matrix, mcol, mono_font,
-    paint_meter, paint_status, paint_text, severity_color, stats,
+    Gauge, LINE, Status, block_title, block_title_marked, cell_text, dim, gauges, kv_line, matrix,
+    mcol, mono_font, paint_meter, paint_status, paint_text, severity_color, stats,
 };
 
 /// Point-in-time copy of what the host list and fleet table display.
@@ -522,8 +522,16 @@ pub fn hardware_tab(
     s: &HostState,
     latest: Option<&HostSummary>,
     d: Option<&HostDetail>,
+    found: &[Finding],
     state: &mut Hardware,
 ) {
+    // What needs attention is marked on the block it is about.
+    let cpu_mark = attention::mark(found, &[Target::Cpu]);
+    let memory_mark = attention::mark(found, &[Target::Ram]);
+    let gpu_mark = attention::mark(found, &[Target::Gpu, Target::GpuMem]);
+    let storage_mark = attention::mark(found, &[Target::Storage]);
+    let (cpu_mark, memory_mark) = (cpu_mark.as_ref(), memory_mark.as_ref());
+    let (gpu_mark, storage_mark) = (gpu_mark.as_ref(), storage_mark.as_ref());
     let top = ui.cursor().top();
     let width = ui.available_width();
     let bottom = ui.available_rect_before_wrap().bottom();
@@ -531,7 +539,7 @@ pub fn hardware_tab(
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("hardware", &s.entry.id))
         .auto_shrink([false, false]);
-    // The host's attention strip can appear or clear above a scrolled
+    // A finding about the whole host can appear or clear above a scrolled
     // viewport. Keep the content at the same screen position.
     if same_size && state.offset > 0. && top != state.top {
         area = area.vertical_scroll_offset((state.offset + top - state.top).max(0.));
@@ -555,7 +563,7 @@ pub fn hardware_tab(
 
         let info = s.info.as_ref();
         let cpu: Card<'_> =
-            Box::new(move |ui| cpu_block(ui, info, latest, d, cpu_height, sensor_block));
+            Box::new(move |ui| cpu_block(ui, info, latest, d, cpu_mark, cpu_height, sensor_block));
         match d {
             None => {
                 band(ui, wide, vec![vec![cpu]]);
@@ -565,16 +573,18 @@ pub fn hardware_tab(
             }
             Some(d) => {
                 let shape = Shape::of(d);
-                let memory: Card<'_> =
-                    Box::new(move |ui| live_section(ui, memory_height, |ui| memory_block(ui, d)));
+                let memory: Card<'_> = Box::new(move |ui| {
+                    live_section(ui, memory_height, |ui| memory_block(ui, d, memory_mark))
+                });
                 let gpu: Card<'_> = Box::new(move |ui| {
                     live_section(ui, gpu_height, |ui| match shape {
-                        Shape::MultiGpu => gpu_matrix(ui, d),
-                        _ => gpu_block(ui, d),
+                        Shape::MultiGpu => gpu_matrix(ui, d, gpu_mark),
+                        _ => gpu_block(ui, d, gpu_mark),
                     })
                 });
-                let storage: Card<'_> =
-                    Box::new(move |ui| storage_block(ui, d, shape != Shape::ManyDrives));
+                let storage: Card<'_> = Box::new(move |ui| {
+                    storage_block(ui, d, shape != Shape::ManyDrives, storage_mark)
+                });
                 let network: Card<'_> = Box::new(move |ui| network_card(ui, d, addresses));
                 // A host without sensors has no block for them.
                 let mut sensors: Vec<Card<'_>> = Vec::new();
@@ -711,11 +721,12 @@ fn cpu_block(
     info: Option<&flanager_proto::HostStaticInfo>,
     latest: Option<&HostSummary>,
     d: Option<&HostDetail>,
+    mark: Option<&Mark>,
     cpu_height: &mut f32,
     sensor_block: &mut f32,
 ) {
     let cores = info.map(|i| format!("{}C / {}T", i.physical_cores, i.logical_cores));
-    block_title(ui, "CPU", cores.as_deref().unwrap_or(""), false);
+    block_title_marked(ui, "CPU", cores.as_deref().unwrap_or(""), false, mark);
     if let Some(i) = info {
         kv_line(ui, KEY_W, "Model", &i.cpu_model).on_hover_text(&i.cpu_model);
     }
@@ -767,7 +778,7 @@ fn cpu_block(
     }
 }
 
-fn memory_block(ui: &mut Ui, d: &HostDetail) {
+fn memory_block(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
     let t = tokens();
     let m = &d.memory;
     let pct = if m.total_bytes > 0 {
@@ -775,7 +786,7 @@ fn memory_block(ui: &mut Ui, d: &HostDetail) {
     } else {
         0.0
     };
-    block_title(ui, "Memory", &ufmt::pct(pct), false);
+    block_title_marked(ui, "Memory", &ufmt::pct(pct), false, mark);
     gauges(
         ui,
         1,
@@ -896,9 +907,9 @@ pub fn vram_gauge(g: &flanager_proto::GpuStats) -> Gauge<'static> {
     }
 }
 
-fn gpu_block(ui: &mut Ui, d: &HostDetail) {
+fn gpu_block(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
     let t = tokens();
-    block_title(ui, "GPU", "", false);
+    block_title_marked(ui, "GPU", "", false, mark);
     if d.gpus.is_empty() {
         ui.label(dim("No GPU telemetry on this host."));
         return;
@@ -980,7 +991,7 @@ fn gpu_heat(temps: &[Option<f32>]) -> Vec<Option<Severity>> {
 }
 
 /// Every card of a host with several, one line each, under their totals.
-fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
+fn gpu_matrix(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
     let t = tokens();
     let asleep = gpus_asleep(d);
     let util: f32 = d.gpus.iter().filter_map(|g| g.util_pct).sum();
@@ -1003,7 +1014,7 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
     if let Some(w) = watts {
         totals.push_str(&format!(" · {w:.0} W"));
     }
-    block_title(ui, &format!("GPU ×{}", d.gpus.len()), &totals, false);
+    block_title_marked(ui, &format!("GPU ×{}", d.gpus.len()), &totals, false, mark);
     let temps: Vec<Option<f32>> = d.gpus.iter().map(|g| g.temp_c).collect();
     let heat = gpu_heat(&temps);
     // The clocks go first where there is no room for everything.
@@ -1192,7 +1203,7 @@ pub fn mount_row(ui: &mut Ui, pct: f32, m: &flanager_proto::MountStats) {
 }
 
 /// Mounts by how full they are and, `with_disks`, the disks under them.
-fn storage_block(ui: &mut Ui, d: &HostDetail, with_disks: bool) {
+fn storage_block(ui: &mut Ui, d: &HostDetail, with_disks: bool, mark: Option<&Mark>) {
     let mounts = mounts_by_fill(d, false);
     let title = if with_disks { "Storage" } else { "Mounts" };
     let count = match mounts.len() {
@@ -1200,7 +1211,7 @@ fn storage_block(ui: &mut Ui, d: &HostDetail, with_disks: bool) {
         1 => "1 mount".into(),
         n => format!("{n} mounts"),
     };
-    block_title(ui, title, &count, false);
+    block_title_marked(ui, title, &count, false, mark);
     if mounts.is_empty() && (d.disks.is_empty() || !with_disks) {
         ui.label(dim("No storage data."));
         return;

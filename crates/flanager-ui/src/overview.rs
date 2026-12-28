@@ -18,8 +18,8 @@ use crate::theme::tokens;
 use crate::ufmt;
 use crate::views;
 use crate::widgets::{
-    LINE, block_title, cell_text, gauges, link_button, matrix, mcol, mono_font, paint_pill,
-    paint_text, paint_trace, prop_font, severity_color, stats, tab_strip,
+    LINE, block_title, block_title_marked, cell_text, gauges, link_button, matrix, mcol, mono_font,
+    paint_pill, paint_text, paint_trace, prop_font, severity_color, stats, tab_strip,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,6 +924,24 @@ fn paint_history_row(
     if let Some(Some(last)) = pts.last() {
         p.circle_filled(*last, 2.0, color);
     }
+    // What needs attention about this reading, in the corner a high trace
+    // leaves free.
+    let target = match m {
+        Metric::Cpu => Some(Target::Cpu),
+        Metric::Ram => Some(Target::Ram),
+        Metric::Gpu => Some(Target::Gpu),
+        Metric::GpuMem => Some(Target::GpuMem),
+        Metric::Net | Metric::Disk => None,
+    };
+    if plot.height() >= 30.0
+        && let Some(target) = target
+        && let Some((severity, text)) = attention::mark(inp.alerts, &[target])
+    {
+        let at = Pos2::new(plot.left() + 6.0, plot.bottom() - 11.0);
+        // The band is already named after the card's memory.
+        let text = text.replace("memory", "sustained");
+        paint_pill(p, at, &text, severity_color(severity));
+    }
 
     // Peak.
     if g.peak > 0.0 {
@@ -1076,7 +1094,8 @@ fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
         ui.add_space(6.0);
     }
 
-    if block_title(ui, "Storage", "open Hardware", true).clicked() {
+    let full = attention::mark(inp.alerts, &[Target::Storage]);
+    if block_title_marked(ui, "Storage", "open Hardware", true, full.as_ref()).clicked() {
         *action = Some(OverviewAction::Hardware);
     }
     match d {
