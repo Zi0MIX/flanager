@@ -912,7 +912,6 @@ impl FlanagerApp {
                         gpu_mem_level: row.gpu_mem_level,
                         alerts: &found,
                         host: &host_ctx,
-                        is_local: s.is_local,
                     };
                     match overview::show(ui, &mut self.overview, &inp) {
                         Some(OverviewAction::OpenProcess {
@@ -1339,6 +1338,12 @@ fn agent_menu(ui: &mut Ui, s: &HostState, nav: &mut Vec<Nav>) {
             _ => "in this program".into(),
         };
         ui.label(dim(format!("Version {version}")));
+        let link = if s.is_local {
+            "Link local"
+        } else {
+            "Link mTLS 1.3"
+        };
+        ui.label(dim(link));
         let (text, tip) = if s.allow_actions {
             ("Actions enabled", "This agent can end processes")
         } else {
