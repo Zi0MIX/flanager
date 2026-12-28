@@ -913,7 +913,6 @@ impl FlanagerApp {
                         alerts: &found,
                         host: &host_ctx,
                         is_local: s.is_local,
-                        allow_actions: s.allow_actions,
                     };
                     match overview::show(ui, &mut self.overview, &inp) {
                         Some(OverviewAction::OpenProcess {

@@ -245,7 +245,6 @@ pub struct Input<'a> {
     /// What may be done to its processes.
     pub host: &'a HostCtx,
     pub is_local: bool,
-    pub allow_actions: bool,
 }
 
 pub struct OverviewState {
@@ -1111,11 +1110,6 @@ fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
                 if inp.is_local { "local" } else { "mTLS 1.3" }.into(),
                 t.text,
             ),
-            if inp.allow_actions {
-                ("ACTIONS", "enabled".into(), t.warn)
-            } else {
-                ("ACTIONS", "read-only".into(), t.text)
-            },
             ("AGENT", version, t.text),
         ],
     );
