@@ -175,6 +175,11 @@ only tested; a manual run of the workflow also builds the packages.
     and opens no others. If NVML counts other cards than the system, it cannot
     tell which is which and opens all.
   - Drivers and adapters may come, go and change while flanager runs.
+- **A busy machine must not silence its agent, nor the agent slow it down.** Run
+  the Windows service at normal priority (`service/winsec.rs`). Below it, Windows
+  lets its threads wait for seconds while other programs keep every CPU busy;
+  above it, the agent would go ahead of them. The CPU limit of its job object
+  bounds what a bug can take.
 - Keep **Hardware** view card and row heights stable when optional readings or
   status banners appear/disappear so scroll position does not jump (covered by
   `crates/flanager-ui/src/views/hardware_tests.rs`).
