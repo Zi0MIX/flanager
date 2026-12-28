@@ -277,6 +277,7 @@ impl OsProvider {
                     vram_total_bytes: c.vram_total,
                     temp_c: c.temp_c,
                     power_watts: c.power_watts,
+                    extra: c.extra,
                     unattributed_util_pct: unattributed_util(
                         c.util_pct.filter(|_| live),
                         Some(host_util_on(c.luid)),

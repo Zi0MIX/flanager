@@ -1,9 +1,11 @@
 //! The graphics cards of this PC and their readings. They come from Windows
 //! itself: load and memory from the WDDM counters ([`super::gpu`]),
-//! temperature and power from the graphics kernel ([`super::kmt`]). Those
-//! counters can miss CUDA programs entirely, so NVML, in its worker process,
-//! adds the load it sees; it also tells how many watts an NVIDIA card's 100%
-//! power stands for. Without the worker, Windows' figures remain. A compute
+//! temperature, power and clocks from the graphics kernel ([`super::kmt`]).
+//! Those counters can miss CUDA programs entirely, so NVML, in its worker
+//! process, adds the load it sees; it also tells how many watts an NVIDIA
+//! card's 100% power stands for, the limit set on it, and how fast its fans
+//! turn, which NVIDIA's driver does not tell Windows. Without the worker,
+//! Windows' figures remain. A compute
 //! card without a display driver (TCC mode) is no graphics adapter to
 //! Windows, so all its readings are NVML's.
 //!
@@ -18,11 +20,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::gpu::{self, Adapter, AdapterWatch, PdhGpu, PdhGpuSample};
-use super::kmt::{self, PciAddress};
+use super::kmt::{self, PciAddress, Sensors};
 use super::sleep::{Access, Device, Rest};
 use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader, Request};
 use crate::gpu::nvml::{Awake, DeviceInfo};
 use crate::gpu::worker::NvmlMonitor;
+use flanager_proto::types::GpuExtra;
 
 /// Several cards may have to be waited for within one [`ANSWER_WAIT`].
 const SENSOR_WAIT: Duration = Duration::from_millis(ANSWER_WAIT.as_millis() as u64 / 4);
@@ -57,6 +60,8 @@ pub struct Card {
     pub vram_total: Option<u64>,
     pub temp_c: Option<f32>,
     pub power_watts: Option<f32>,
+    /// Fan, clocks and power limit, read with the sensors.
+    pub extra: GpuExtra,
     pub access: Access,
     /// Since when the readings are the last ones before the card went silent.
     pub frozen: Option<Instant>,
@@ -80,6 +85,7 @@ impl Card {
         self.vram_used = None;
         self.temp_c = None;
         self.power_watts = None;
+        self.extra = GpuExtra::default();
     }
 
     fn is(&self, other: &Card) -> bool {
@@ -108,8 +114,8 @@ struct Slot {
     device: Option<Device>,
     rest: Rest,
     access: Access,
-    /// Asks for temperature and power, by LUID.
-    sensors: DeviceThread<u64, (Option<f32>, Option<f32>)>,
+    /// Asks the graphics kernel for the sensors, by LUID.
+    sensors: DeviceThread<u64, Sensors>,
     sensors_silent: Option<Instant>,
     cuda_unknown: bool,
 }
@@ -179,26 +185,43 @@ impl Cards {
 
         let held = self.add_nvml(now, tier, &mut pdh);
         let unlisted = self.unlisted(now, &mut pdh);
+        // What only NVML tells about the cards Windows lists.
+        let from_nvml: Vec<GpuExtra> = self.slots.iter().map(|s| self.nvml_extra(s)).collect();
         let fresh = self
             .slots
             .iter_mut()
-            .map(|s| {
+            .zip(from_nvml)
+            .map(|(s, nvml)| {
                 let a = &s.adapter;
                 let (vram_used, vram_total) = a.vram(Some(&pdh));
-                let (temp_c, power_pct) = if tier == Tier::Detail && s.access == Access::Open {
+                let asked = tier == Tier::Detail && s.access == Access::Open;
+                let sensors = if asked {
                     let answer = s.sensors.ask(a.luid, SENSOR_WAIT);
                     // A driver that is being stopped answers without values.
                     let lost = match answer {
-                        Some((None, None)) => had_sensors(&self.last, s.pci),
+                        Some(v) if v.is_empty() => had_sensors(&self.last, s.pci),
                         Some(_) => false,
                         None => true,
                     };
                     s.sensors_silent = lost.then(|| s.sensors_silent.unwrap_or(now));
                     answer.unwrap_or_default()
                 } else {
-                    (None, None)
+                    Sensors::default()
                 };
+                let Sensors {
+                    temp_c, power_pct, ..
+                } = sensors;
                 let limit = s.pci.and_then(|p| self.limits.get(&p));
+                let extra = if asked {
+                    GpuExtra {
+                        fan_rpm: sensors.fan_rpm,
+                        core_mhz: sensors.core_mhz,
+                        mem_mhz: sensors.mem_mhz,
+                        ..nvml
+                    }
+                } else {
+                    GpuExtra::default()
+                };
                 Card {
                     name: a.name.clone(),
                     luid: a.luid,
@@ -209,6 +232,7 @@ impl Cards {
                     vram_total,
                     temp_c,
                     power_watts: limit.zip(power_pct).map(|(l, p)| l * p / 100.0),
+                    extra,
                     access: s.access,
                     frozen: None,
                     sensors_silent: s.sensors_silent.filter(|_| s.access == Access::Open),
@@ -327,6 +351,22 @@ impl Cards {
         held
     }
 
+    /// Fan speed and power limit of the card in `slot`, as NVML last read
+    /// them: nothing for a card it does not know or was not allowed to ask.
+    fn nvml_extra(&self, slot: &Slot) -> GpuExtra {
+        let mut devices = self.nvml.devices().iter();
+        let device = devices.position(|d| {
+            let pci = d.bus_id.as_deref().and_then(kmt::parse_bus_id);
+            pci.is_some() && pci == slot.pci
+        });
+        let read = device.and_then(|d| self.nvml.extra(d)).unwrap_or_default();
+        GpuExtra {
+            fan_pct: read.fan_pct,
+            power_limit_watts: read.power_limit_watts,
+            ..Default::default()
+        }
+    }
+
     /// The adapter that is this NVML device.
     fn slot_of(&self, d: &DeviceInfo) -> Option<usize> {
         let pci = kmt::parse_bus_id(d.bus_id.as_deref()?)?;
@@ -370,6 +410,7 @@ impl Cards {
                 vram_total: stats.vram_total_bytes,
                 temp_c: stats.temp_c,
                 power_watts: stats.power_watts,
+                extra: self.nvml.extra(i).unwrap_or_default(),
                 frozen: self.nvml.silent_since(i).filter(late),
                 users_unknown: !self.nvml.processes_known(i),
                 ..Default::default()
@@ -443,9 +484,7 @@ fn enumerate() -> Vec<Slot> {
                 device: pci.and_then(Device::display_adapter),
                 rest: Rest::default(),
                 access: Access::Open,
-                sensors: DeviceThread::new("flanager-gpu-sensors", || {
-                    Box::new(kmt::temperature_and_power)
-                }),
+                sensors: DeviceThread::new("flanager-gpu-sensors", || Box::new(kmt::sensors)),
                 sensors_silent: None,
                 cuda_unknown: false,
             }
@@ -486,6 +525,7 @@ fn hold(last: Vec<Card>, fresh: Vec<Card>, tier: Tier, now: Instant) -> Vec<Card
                 if keep && out[i].access != Access::Down {
                     out[i].temp_c = old.temp_c;
                     out[i].power_watts = old.power_watts;
+                    out[i].extra = old.extra;
                 }
                 continue;
             }
@@ -541,6 +581,11 @@ mod tests {
             vram_used: Some(10),
             temp_c: Some(50.0),
             power_watts: Some(20.0),
+            extra: GpuExtra {
+                fan_pct: Some(30.0),
+                core_mhz: Some(2100.0),
+                ..Default::default()
+            },
             ..card(name, bus, luid)
         }
     }
@@ -630,6 +675,7 @@ mod tests {
         let hanging = |util| Card {
             temp_c: None,
             power_watts: None,
+            extra: GpuExtra::default(),
             sensors_silent: Some(t),
             ..live("A", 1, 10, util)
         };
@@ -639,9 +685,11 @@ mod tests {
             (cards[0].util_pct, cards[0].temp_c, cards[0].frozen),
             (Some(31.0), Some(50.0), None)
         );
+        assert_eq!(cards[0].extra.fan_pct, Some(30.0));
         for tier in [Tier::Summary, Tier::Detail] {
             let cards = hold(cards.clone(), vec![hanging(32.0)], tier, t + HOLD);
             assert_eq!((cards[0].util_pct, cards[0].temp_c), (Some(32.0), None));
+            assert!(cards[0].extra.is_empty());
         }
     }
 
@@ -659,6 +707,7 @@ mod tests {
         let summary = Card {
             temp_c: None,
             power_watts: None,
+            extra: GpuExtra::default(),
             ..live("A", 1, 10, 9.0)
         };
         let cards = hold(

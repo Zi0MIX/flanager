@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flanager_proto::types::GpuStats;
-use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
+use flanager_proto::types::{GpuExtra, GpuStats};
+use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::struct_wrappers::device::ProcessInfo;
@@ -122,6 +122,8 @@ pub struct Quick {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct RawDevice {
     pub(super) stats: GpuStats,
+    /// `stats` leaves its own out when it is sent to the parent.
+    pub(super) extra: GpuExtra,
     procs: DeviceProcs,
     /// A program has the device open for compute alone.
     pub(super) compute: bool,
@@ -145,6 +147,7 @@ impl RawDevice {
                 name: info.name.clone(),
                 ..Default::default()
             },
+            extra: GpuExtra::default(),
             procs: DeviceProcs::default(),
             compute: false,
         }
@@ -221,6 +224,9 @@ struct DeviceState {
     graphics_ok: bool,
     temp_ok: bool,
     power_ok: bool,
+    fan_ok: bool,
+    limit_ok: bool,
+    clocks_ok: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -260,6 +266,9 @@ fn open_device() -> Reader<Call, Answer> {
         graphics_ok: true,
         temp_ok: true,
         power_ok: true,
+        fan_ok: true,
+        limit_ok: true,
+        clocks_ok: true,
     };
     Box::new(move |call| {
         let Ok(dev) = call.nvml.device_by_index(call.index) else {
@@ -337,6 +346,32 @@ fn read_full(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) -> Answer 
             Ok(mw) => stats.power_watts = Some(mw as f32 / 1000.0),
             Err(e) => state.power_ok = !is_permanent(&e),
         }
+    }
+    let extra = &mut out.raw.extra;
+    // A laptop's card has no fan of its own to report.
+    if state.fan_ok {
+        match dev.fan_speed(0) {
+            Ok(pct) => extra.fan_pct = Some(pct.min(100) as f32),
+            Err(e) => state.fan_ok = !is_permanent(&e),
+        }
+    }
+    if state.limit_ok {
+        match dev.enforced_power_limit() {
+            Ok(mw) => extra.power_limit_watts = (mw > 0).then_some(mw as f32 / 1000.0),
+            Err(e) => state.limit_ok = !is_permanent(&e),
+        }
+    }
+    if state.clocks_ok {
+        let clocks = (
+            dev.clock_info(Clock::Graphics),
+            dev.clock_info(Clock::Memory),
+        );
+        if let (Err(a), Err(b)) = &clocks {
+            state.clocks_ok = !(is_permanent(a) && is_permanent(b));
+        }
+        let mhz = |r: Result<u32, NvmlError>| r.ok().filter(|v| *v > 0).map(|v| v as f32);
+        extra.core_mhz = mhz(clocks.0);
+        extra.mem_mhz = mhz(clocks.1);
     }
     (out.raw.procs, out.raw.compute) = read_device_procs(dev, state);
     out
@@ -487,9 +522,13 @@ fn answers<T>(r: &Result<T, NvmlError>) -> bool {
 pub(super) fn attribute(raw: Vec<RawDevice>, is_host_pid: &dyn Fn(u32) -> bool) -> NvmlSample {
     let mut out = NvmlSample::default();
     for RawDevice {
-        mut stats, procs, ..
+        mut stats,
+        extra,
+        procs,
+        ..
     } in raw
     {
+        stats.extra = extra;
         let host_util = procs.util.as_ref().map(|m| {
             m.iter()
                 .filter(|(pid, _)| is_host_pid(**pid))
@@ -844,12 +883,18 @@ mod tests {
                 util: Some([(1, (20.0, 25.0)), (2, (60.0, 60.0))].into()),
                 vram: Some([(1, Some(300)), (2, Some(500))].into()),
             },
+            extra: GpuExtra {
+                fan_pct: Some(35.0),
+                ..Default::default()
+            },
             compute: false,
         };
         // PID 2 is a VM worker: listed, but its load stays unattributed.
         let s = attribute(vec![raw], &|pid| pid == 1);
         assert_eq!(s.devices[0].unattributed_util_pct, Some(70.0));
         assert_eq!(s.devices[0].unattributed_vram_bytes, Some(700));
+        // What does not travel inside the readings is put back into them.
+        assert_eq!(s.devices[0].extra.fan_pct, Some(35.0));
         assert_eq!(s.processes[&1].util_pct, Some(25.0));
         assert_eq!(s.processes[&2].vram_bytes, Some(500));
     }

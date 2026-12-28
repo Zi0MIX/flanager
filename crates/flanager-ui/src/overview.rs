@@ -18,7 +18,7 @@ use crate::theme::tokens;
 use crate::ufmt;
 use crate::views;
 use crate::widgets::{
-    LINE, block_title, cell_text, link_button, matrix, mcol, mono_font, paint_meter, paint_pill,
+    LINE, block_title, cell_text, gauges, link_button, matrix, mcol, mono_font, paint_pill,
     paint_text, paint_trace, prop_font, severity_color, stats, tab_strip,
 };
 
@@ -1044,33 +1044,18 @@ fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
                 &[
                     ("LOAD", load(g), t.text),
                     ("TEMP", ufmt::opt(g.temp_c, ufmt::temp), hot(g)),
-                    (
-                        "POWER",
-                        ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
-                        t.text,
-                    ),
-                    (
-                        "VRAM",
-                        ufmt::opt(vram(g), |(u, tot)| ufmt::cap_pair_short(u, tot)),
-                        t.text,
-                    ),
+                    ("FAN", views::fan_text(g), t.text),
+                    ("CLOCK", views::clock_text(g.extra.core_mhz), t.text),
                 ],
             );
-            let (bar, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
-            let frac = vram(g).map_or(0.0, |(u, tot)| u as f32 / tot as f32);
-            paint_meter(
-                ui.painter(),
-                bar.shrink2(Vec2::new(0.0, 1.0)),
-                frac,
-                views::capacity_color(frac * 100.0, attention::GPU_MEM_WARN, 101.0, t.gpu_mem),
-            );
+            gauges(ui, 2, &[views::vram_gauge(g), views::power_gauge(g)]);
         } else {
             block_title(ui, "GPU", &format!("{} cards", d.gpus.len()), false);
             let cols = [
                 mcol("CARD", 0.0, false),
                 mcol("LOAD", 46.0, true),
                 mcol("TEMP", 48.0, true),
+                mcol("FAN", 40.0, true),
                 mcol("W", 40.0, true),
                 mcol("VRAM", 84.0, true),
             ];
@@ -1080,7 +1065,8 @@ fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
                     0 => (short_gpu(&g.name), t.text),
                     1 => (load(g), t.text),
                     2 => (ufmt::opt(g.temp_c, ufmt::temp), hot(g)),
-                    3 => (ufmt::opt(g.power_watts, |w| format!("{w:.0}")), t.text2),
+                    3 => (views::fan_text(g), t.text2),
+                    4 => (ufmt::opt(g.power_watts, |w| format!("{w:.0}")), t.text2),
                     _ => (
                         ufmt::opt(vram(g), |(u, tot)| ufmt::cap_pair_short(u, tot)),
                         t.text2,

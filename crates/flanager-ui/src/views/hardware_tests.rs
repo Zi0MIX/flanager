@@ -396,3 +396,46 @@ fn a_few_disks_stay_with_their_mounts() {
     assert!(!all.iter().any(|(k, _)| k.starts_with("Block devices")));
     assert_eq!(all.iter().filter(|(k, _)| k == "DEV").count(), 1);
 }
+
+#[test]
+fn fan_clocks_and_power_limit_fill_slots_that_are_always_there() {
+    let extra = flanager_proto::GpuExtra {
+        fan_pct: Some(37.),
+        fan_rpm: Some(1180),
+        core_mhz: Some(2100.),
+        mem_mhz: Some(7000.),
+        power_limit_watts: Some(450.),
+    };
+    // One card: an older agent's leaves the slots empty, not out.
+    let mut d = detail();
+    d.gpus = cards(1);
+    let old = texts(&d, 1040.);
+    d.gpus[0].extra = extra;
+    let new = texts(&d, 1040.);
+    for label in ["FAN", "CORE CLOCK", "MEMORY CLOCK", "POWER LIMIT", "eth2"] {
+        assert_eq!(find(&old, label), find(&new, label), "{label}");
+    }
+    find(&old, "300 W");
+    for value in ["37%", "2100 MHz", "7000 MHz", "450 W", "300 / 450 W"] {
+        find(&new, value);
+    }
+    // Without the share of its top speed, a fan shows its revolutions.
+    d.gpus[0].extra.fan_pct = None;
+    find(&texts(&d, 1040.), "1180 rpm");
+
+    // Several cards: the clocks have a column each where there is room.
+    d.gpus = cards(3);
+    d.gpus[1].extra = extra;
+    for (width, clocks) in [(620., false), (1580., true)] {
+        let all = texts(&d, width);
+        find(&all, "FAN");
+        find(&all, "37%");
+        find(&all, "300 / 450 W");
+        assert_eq!(all.iter().any(|(k, _)| k == "CORE"), clocks, "{width}");
+        assert_eq!(all.iter().any(|(k, _)| k == "2100 MHz"), clocks, "{width}");
+        // Every card is still on its line.
+        for i in 0..3 {
+            find(&all, &format!("Card {i}"));
+        }
+    }
+}

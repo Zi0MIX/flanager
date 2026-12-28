@@ -558,6 +558,12 @@ impl NvmlMonitor {
         self.last.get(device).map(|d| &d.stats)
     }
 
+    /// Fan, clocks and power limit of a device, as last read.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn extra(&self, device: usize) -> Option<flanager_proto::GpuExtra> {
+        self.last.get(device).map(|d| d.extra)
+    }
+
     /// How long until the next worker is started, if one is due at all.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn next_start(&self, now: Instant) -> Option<Duration> {

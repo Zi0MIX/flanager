@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use flanager_proto::types::{GpuStats, ProcessRow};
+use flanager_proto::types::{GpuExtra, GpuStats, ProcessRow};
 
 use super::power::{RuntimePm, poll_allowed};
 use super::{read_trim, read_u64};
@@ -111,6 +111,15 @@ struct Files {
     power: Vec<PathBuf>,
     /// Cumulative energy in microjoules (power derived from deltas).
     energy: Option<PathBuf>,
+    /// Revolutions per minute.
+    fan: Option<PathBuf>,
+    /// What the fan is driven with, of 255.
+    pwm: Option<PathBuf>,
+    /// Clocks of the processor and of the memory, in Hz (amdgpu).
+    core_clock: Option<PathBuf>,
+    mem_clock: Option<PathBuf>,
+    /// The power limit in microwatts.
+    power_cap: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -120,6 +129,7 @@ struct Raw {
     vram_total: Option<u64>,
     temp_c: Option<f32>,
     power_watts: Option<f32>,
+    extra: GpuExtra,
 }
 
 /// The files of a card to read; with `true` also the sensors.
@@ -163,6 +173,16 @@ fn open_card() -> Reader<AskCard, Raw> {
                 }
             }
         }
+        let mhz = |f| number(f).filter(|hz| *hz > 0).map(|hz| hz as f32 / 1e6);
+        raw.extra = GpuExtra {
+            fan_pct: number(&files.pwm).map(|v| v.min(255) as f32 / 2.55),
+            fan_rpm: number(&files.fan).and_then(|v| u32::try_from(v).ok()),
+            core_mhz: mhz(&files.core_clock),
+            mem_mhz: mhz(&files.mem_clock),
+            power_limit_watts: number(&files.power_cap)
+                .filter(|uw| *uw > 0)
+                .map(|uw| uw as f32 / 1e6),
+        };
         raw
     })
 }
@@ -285,6 +305,7 @@ fn read_card(dev: &Path) -> Option<Card> {
     let hwmon = std::fs::read_dir(dev.join("hwmon"))
         .ok()
         .and_then(|rd| rd.flatten().map(|e| e.path()).min());
+    let sensor = |f: &str| hwmon.as_ref().map(|h| h.join(f)).filter(|p| p.exists());
     let (temp, power, energy) = match &hwmon {
         Some(h) => {
             // amdgpu labels temp1 "edge"; prefer it over junction/mem.
@@ -317,6 +338,11 @@ fn read_card(dev: &Path) -> Option<Card> {
             temp,
             power,
             energy,
+            fan: sensor("fan1_input"),
+            pwm: sensor("pwm1"),
+            core_clock: sensor("freq1_input"),
+            mem_clock: sensor("freq2_input"),
+            power_cap: sensor("power1_cap"),
         }),
         pm: RuntimePm::probe(dev),
         reader: DeviceThread::new("flanager-drm-card", open_card),
@@ -506,6 +532,7 @@ impl DrmGpus {
                 power_watts: raw.power_watts,
                 unattributed_util_pct,
                 unattributed_vram_bytes,
+                extra: raw.extra,
             });
         }
         notes
@@ -916,6 +943,11 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
             ("hwmon/hwmon5/temp1_label", "edge"),
             ("hwmon/hwmon5/temp1_input", "52000"),
             ("hwmon/hwmon5/power1_average", "45000000"),
+            ("hwmon/hwmon5/power1_cap", "203000000"),
+            ("hwmon/hwmon5/fan1_input", "1180"),
+            ("hwmon/hwmon5/pwm1", "102"),
+            ("hwmon/hwmon5/freq1_input", "2100000000"),
+            ("hwmon/hwmon5/freq2_input", "0"),
         ] {
             fs::write(dev.join(f), v).unwrap();
         }
@@ -948,6 +980,17 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         assert_eq!(s.vram_used_bytes, Some(1 << 30));
         assert_eq!(s.temp_c, Some(52.0));
         assert_eq!(s.power_watts, Some(45.0));
+        assert_eq!(
+            s.extra,
+            GpuExtra {
+                fan_pct: Some(40.0),
+                fan_rpm: Some(1180),
+                core_mhz: Some(2100.0),
+                // The card is not clocking its memory, or does not say.
+                mem_mhz: None,
+                power_limit_watts: Some(203.0),
+            }
+        );
         // No processes and full visibility: everything is unattributed.
         assert_eq!(s.unattributed_util_pct, Some(37.0));
         assert_eq!(s.unattributed_vram_bytes, Some(1 << 30));

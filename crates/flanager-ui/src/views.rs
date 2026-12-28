@@ -879,6 +879,55 @@ fn gpu_load_text(g: &flanager_proto::GpuStats, asleep: bool) -> String {
 }
 
 /// Each graphics card with its memory, load, temperature and power.
+/// How fast a card's fan turns: the share of its top speed where the
+/// driver tells it, else the revolutions.
+pub fn fan_text(g: &flanager_proto::GpuStats) -> String {
+    match (g.extra.fan_pct, g.extra.fan_rpm) {
+        (Some(pct), _) => ufmt::pct(pct),
+        (None, Some(rpm)) => format!("{rpm} rpm"),
+        (None, None) => ufmt::MISSING.into(),
+    }
+}
+
+pub fn clock_text(mhz: Option<f32>) -> String {
+    ufmt::opt(mhz, |m| format!("{m:.0} MHz"))
+}
+
+/// A card's power beside the limit set on it, and the share of it in use.
+pub fn power_gauge(g: &flanager_proto::GpuStats) -> Gauge<'static> {
+    let t = tokens();
+    let limit = g.extra.power_limit_watts.filter(|l| *l > 0.0);
+    let frac = g.power_watts.zip(limit).map(|(w, l)| w / l);
+    Gauge {
+        label: "Power",
+        value: match (g.power_watts, limit) {
+            (Some(w), Some(l)) => format!("{w:.0} / {l:.0} W"),
+            (Some(w), None) => format!("{w:.0} W"),
+            (None, Some(l)) => format!("{} / {l:.0} W", ufmt::MISSING),
+            (None, None) => ufmt::MISSING.into(),
+        },
+        frac,
+        color: capacity_color(frac.unwrap_or(0.0) * 100.0, 95.0, 101.0, t.gpu),
+    }
+}
+
+pub fn vram_gauge(g: &flanager_proto::GpuStats) -> Gauge<'static> {
+    let t = tokens();
+    let vram = g.vram_used_bytes.zip(g.vram_total_bytes.filter(|t| *t > 0));
+    let pct = vram.map(|(u, tot)| u as f32 / tot as f32 * 100.0);
+    Gauge {
+        label: "VRAM",
+        value: ufmt::opt(vram, |(u, tot)| ufmt::cap_pair(u, tot)),
+        frac: pct.map(|p| p / 100.0),
+        color: capacity_color(
+            pct.unwrap_or(0.0),
+            attention::GPU_MEM_WARN,
+            101.0,
+            t.gpu_mem,
+        ),
+    }
+}
+
 fn gpu_block(ui: &mut Ui, d: &HostDetail) {
     let t = tokens();
     block_title(ui, "GPU", "", false);
@@ -902,23 +951,7 @@ fn gpu_block(ui: &mut Ui, d: &HostDetail) {
             t.text,
             name.width(),
         );
-        let vram = g.vram_used_bytes.zip(g.vram_total_bytes.filter(|t| *t > 0));
-        let pct = vram.map(|(u, tot)| u as f32 / tot as f32 * 100.0);
-        gauges(
-            ui,
-            1,
-            &[Gauge {
-                label: "VRAM",
-                value: ufmt::opt(vram, |(u, tot)| ufmt::cap_pair(u, tot)),
-                frac: pct.map(|p| p / 100.0),
-                color: capacity_color(
-                    pct.unwrap_or(0.0),
-                    attention::GPU_MEM_WARN,
-                    101.0,
-                    t.gpu_mem,
-                ),
-            }],
-        );
+        gauges(ui, 2, &[vram_gauge(g), power_gauge(g)]);
         stats(
             ui,
             &[
@@ -929,9 +962,17 @@ fn gpu_block(ui: &mut Ui, d: &HostDetail) {
                     g.temp_c
                         .map_or(t.text, |c| capacity_color(c, GPU_WARM, GPU_HOT, t.text)),
                 ),
+                ("FAN", fan_text(g), t.text),
+            ],
+        );
+        stats(
+            ui,
+            &[
+                ("CORE CLOCK", clock_text(g.extra.core_mhz), t.text),
+                ("MEMORY CLOCK", clock_text(g.extra.mem_mhz), t.text),
                 (
-                    "POWER",
-                    ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
+                    "POWER LIMIT",
+                    ufmt::opt(g.extra.power_limit_watts, |w| format!("{w:.0} W")),
                     t.text,
                 ),
             ],
@@ -997,19 +1038,27 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
     block_title(ui, &format!("GPU ×{}", d.gpus.len()), &totals, false);
     let temps: Vec<Option<f32>> = d.gpus.iter().map(|g| g.temp_c).collect();
     let heat = gpu_heat(&temps);
-    let cols = [
+    // The clocks go first where there is no room for everything.
+    let room = ui.available_width();
+    let cols: Vec<_> = [
         mcol("#", 24.0, false),
         mcol("MODEL", 0.0, false),
         mcol("UTIL", 56.0, true),
-        mcol("VRAM", 204.0, true),
+        mcol("VRAM", if room < 700.0 { 170.0 } else { 204.0 }, true),
         mcol("TEMP", 60.0, true),
-        mcol("POWER", 64.0, true),
-    ];
+        mcol("FAN", 52.0, true),
+        mcol("CORE", 76.0, true),
+        mcol("MEM", 76.0, true),
+        mcol("POWER", 104.0, true),
+    ]
+    .into_iter()
+    .filter(|c| room >= 900.0 || !matches!(c.title, "CORE" | "MEM"))
+    .collect();
     let out = matrix(ui, &cols, d.gpus.len(), 1, 20.0, |p, i, k, cell| {
         let g = &d.gpus[i];
         let level = heat[i];
-        match k {
-            0 => {
+        match cols[k].title {
+            "#" => {
                 if let Some(level) = level {
                     p.vline(
                         cell.left() - 1.0,
@@ -1025,7 +1074,7 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
                     t.muted,
                 );
             }
-            1 => {
+            "MODEL" => {
                 paint_text(
                     p,
                     cell.left_center() + Vec2::new(2.0, 0.0),
@@ -1036,13 +1085,13 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
                     cell.width() - 6.0,
                 );
             }
-            2 => cell_text(p, cell, true, &gpu_load_text(g, asleep), t.text),
-            3 => {
+            "UTIL" => cell_text(p, cell, true, &gpu_load_text(g, asleep), t.text),
+            "VRAM" => {
                 let vram = pairs(g);
                 let pct = vram.map_or(0.0, |(u, tot)| u as f32 / tot as f32 * 100.0);
                 let bar = egui::Rect::from_min_size(
                     egui::pos2(cell.left() + 8.0, cell.center().y - 2.0),
-                    Vec2::new(84.0, 4.0),
+                    Vec2::new(cell.width() - 120.0, 4.0),
                 );
                 paint_meter(
                     p,
@@ -1054,20 +1103,28 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
                 let rest = cell.with_min_x(bar.right() + 4.0);
                 cell_text(p, rest, true, &text, t.text2);
             }
-            4 => cell_text(
+            "TEMP" => cell_text(
                 p,
                 cell,
                 true,
                 &ufmt::opt(g.temp_c, ufmt::temp),
                 level.map_or(t.text2, severity_color),
             ),
-            _ => cell_text(
-                p,
-                cell,
-                true,
-                &ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
-                t.text2,
-            ),
+            "FAN" => cell_text(p, cell, true, &fan_text(g), t.text2),
+            "CORE" => cell_text(p, cell, true, &clock_text(g.extra.core_mhz), t.text2),
+            "MEM" => cell_text(p, cell, true, &clock_text(g.extra.mem_mhz), t.text2),
+            _ => {
+                let gauge = power_gauge(g);
+                // The share of the limit in use, under the figures.
+                if let Some(frac) = gauge.frac {
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(cell.left() + 10.0, cell.bottom() - 3.0),
+                        egui::pos2(cell.right(), cell.bottom() - 1.0),
+                    );
+                    paint_meter(p, bar, frac, gauge.color);
+                }
+                cell_text(p, cell, true, &gauge.value, t.text2);
+            }
         }
     });
     if let Some(i) = out.hovered_row() {

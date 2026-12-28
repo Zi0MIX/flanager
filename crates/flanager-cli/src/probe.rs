@@ -248,6 +248,17 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
                             g.temp_c.map(|t| format!("{t:.0}°C")).unwrap_or("-".into()),
                             g.power_watts.map(|w| format!("{w:.0} W")).unwrap_or("-".into()),
                         );
+                        let x = g.extra;
+                        if !x.is_empty() {
+                            say!(
+                                "    fan {} {} core {} mem {} limit {}",
+                                x.fan_pct.map(fmt::pct).unwrap_or("-".into()),
+                                x.fan_rpm.map(|v| format!("{v} rpm")).unwrap_or("-".into()),
+                                x.core_mhz.map(|v| format!("{v:.0} MHz")).unwrap_or("-".into()),
+                                x.mem_mhz.map(|v| format!("{v:.0} MHz")).unwrap_or("-".into()),
+                                x.power_limit_watts.map(|w| format!("{w:.0} W")).unwrap_or("-".into()),
+                            );
+                        }
                     }
                     let mut procs = d.processes.clone();
                     procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));

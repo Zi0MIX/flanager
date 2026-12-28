@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::msg::{ClientMsg, ServerMsg};
-use crate::types::GpuLoad;
+use crate::types::{GpuExtra, GpuLoad};
 
 /// Maximum frame size (flags + payload): 4 MiB.
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -104,6 +104,9 @@ const ADDRESSES_V1: &[u8] = b"AD01";
 const RESTART_V1: &[u8] = b"RE01";
 /// Per sample: total load (`f32`) and number of cards (`u8`, 0 for none).
 const GPU_LOAD_V1: &[u8] = b"GL01";
+/// One [`GpuExtra`] for each card of a detail. Older viewers stop reading
+/// at the first extension they do not know, so new ones go last.
+const GPU_EXTRA_V1: &[u8] = b"GX01";
 
 pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
     let mut bytes = postcard::to_stdvec(msg)?;
@@ -162,6 +165,13 @@ pub fn encode_server(msg: &ServerMsg) -> Result<Vec<u8>, CodecError> {
             bytes.extend_from_slice(&total.to_le_bytes());
             bytes.push(cards);
         }
+    }
+    if let ServerMsg::Detail(d) = msg
+        && d.gpus.iter().any(|g| !g.extra.is_empty())
+    {
+        bytes.extend_from_slice(GPU_EXTRA_V1);
+        let extra: Vec<GpuExtra> = d.gpus.iter().map(|g| g.extra).collect();
+        bytes.extend(postcard::to_stdvec(&extra)?);
     }
     frame_bytes(&bytes, msg.compressible())
 }
@@ -248,13 +258,24 @@ pub async fn read_server<R: AsyncRead + Unpin>(r: &mut R) -> Result<ServerMsg, C
         tail = rest;
     }
     if let Some(rest) = tail.strip_prefix(GPU_LOAD_V1) {
-        let (loads, _) = per_sample::<5>(rest, samples.len())?;
+        let (loads, rest) = per_sample::<5>(rest, samples.len())?;
         for (sample, [a, b, c, d, cards]) in samples.iter_mut().zip(loads) {
             let total_pct = f32::from_le_bytes([*a, *b, *c, *d]);
             sample.gpu_total = (*cards > 0 && total_pct.is_finite()).then_some(GpuLoad {
                 total_pct,
                 cards: *cards,
             });
+        }
+        tail = rest;
+    }
+    if let ServerMsg::Detail(d) = &mut msg
+        && let Some(bytes) = tail.strip_prefix(GPU_EXTRA_V1)
+    {
+        // By position; what is sent for cards the detail does not have is
+        // dropped.
+        let (extra, _) = postcard::take_from_bytes::<Vec<GpuExtra>>(bytes)?;
+        for (gpu, extra) in d.gpus.iter_mut().zip(extra) {
+            gpu.extra = extra.sane();
         }
     }
     Ok(msg)
@@ -494,6 +515,85 @@ mod tests {
             decode_payload::<ServerMsg>(frame[4], &frame[5..]).unwrap();
             assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
         }
+    }
+
+    #[tokio::test]
+    async fn gpu_extras_are_optional_and_come_last() {
+        let card = |extra| GpuStats {
+            name: "card".into(),
+            util_pct: Some(5.0),
+            extra,
+            ..Default::default()
+        };
+        let extra = GpuExtra {
+            fan_pct: Some(40.0),
+            fan_rpm: Some(1200),
+            core_mhz: Some(2100.0),
+            mem_mhz: Some(7000.0),
+            power_limit_watts: Some(170.0),
+        };
+        let mut legacy = sample_detail(0);
+        legacy.gpus = vec![card(GpuExtra::default()); 2];
+        let mut new = legacy.clone();
+        new.gpus[1].extra = extra;
+        let legacy = ServerMsg::Detail(legacy);
+        let plain = encode_server(&legacy).unwrap();
+        assert_eq!(read_server(&mut plain.as_slice()).await.unwrap(), legacy);
+        // With and without the extensions that go before it.
+        for (id, loads) in [
+            (None, false),
+            (Some(7), false),
+            (None, true),
+            (Some(7), true),
+        ] {
+            let mut d = new.clone();
+            d.summary.ryzen_sample_id = id;
+            if loads {
+                d.summary.set_gpu_load([Some(1.0), Some(2.0)]);
+            }
+            let msg = ServerMsg::Detail(d);
+            let frame = encode_server(&msg).unwrap();
+            assert!(frame.len() > plain.len());
+            // An older viewer reads the detail and ignores the extras.
+            let old: ServerMsg = decode_payload(frame[4], &frame[5..]).unwrap();
+            let ServerMsg::Detail(old) = old else {
+                panic!("not a detail")
+            };
+            assert!(old.gpus.iter().all(|g| g.extra.is_empty()));
+            assert_eq!(read_server(&mut frame.as_slice()).await.unwrap(), msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn gpu_extras_of_a_faulty_peer_are_dropped() {
+        let mut d = sample_detail(0);
+        d.gpus = vec![GpuStats::default()];
+        let mut bytes = postcard::to_stdvec(&ServerMsg::Detail(d)).unwrap();
+        bytes.extend_from_slice(GPU_EXTRA_V1);
+        let nonsense = GpuExtra {
+            fan_pct: Some(f32::NAN),
+            fan_rpm: Some(u32::MAX),
+            core_mhz: Some(-1.0),
+            mem_mhz: Some(f32::INFINITY),
+            power_limit_watts: Some(150.0),
+        };
+        // More cards than the detail has.
+        bytes.extend(postcard::to_stdvec(&vec![nonsense; 3]).unwrap());
+        let frame = frame_bytes(&bytes, false).unwrap();
+        let ServerMsg::Detail(d) = read_server(&mut frame.as_slice()).await.unwrap() else {
+            panic!("not a detail")
+        };
+        assert_eq!(d.gpus.len(), 1);
+        assert_eq!(
+            d.gpus[0].extra,
+            GpuExtra {
+                power_limit_watts: Some(150.0),
+                ..Default::default()
+            }
+        );
+        // Cut short, it is a broken frame like any other.
+        let cut = frame_bytes(&bytes[..bytes.len() - 2], false).unwrap();
+        assert!(read_server(&mut cut.as_slice()).await.is_err());
     }
 
     #[tokio::test]

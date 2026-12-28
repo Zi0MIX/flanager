@@ -309,6 +309,43 @@ pub struct GpuStats {
     /// unrelated host process.
     pub unattributed_util_pct: Option<f32>,
     pub unattributed_vram_bytes: Option<u64>,
+    /// Fan, clocks and power limit. Sent as a protocol 2 extension of
+    /// `Detail`; empty for agents up to 0.3.2.
+    #[serde(skip)]
+    pub extra: GpuExtra,
+}
+
+/// What an agent may know about a graphics card beyond [`GpuStats`]' first
+/// fields. Every reading is optional: drivers differ in what they tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuExtra {
+    /// Fan speed in percent of its highest; 0 for fans that stand still.
+    pub fan_pct: Option<f32>,
+    pub fan_rpm: Option<u32>,
+    /// Clock of the graphics processor.
+    pub core_mhz: Option<f32>,
+    /// Clock of the card's memory.
+    pub mem_mhz: Option<f32>,
+    /// The power the card may draw, as currently set.
+    pub power_limit_watts: Option<f32>,
+}
+
+impl GpuExtra {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Without values no card can have, which a faulty peer might send.
+    pub fn sane(self) -> Self {
+        let within = |v: Option<f32>, max: f32| v.filter(|v| (0.0..=max).contains(v));
+        Self {
+            fan_pct: within(self.fan_pct, 100.0),
+            fan_rpm: self.fan_rpm.filter(|v| *v <= 100_000),
+            core_mhz: within(self.core_mhz, 100_000.0),
+            mem_mhz: within(self.mem_mhz, 100_000.0),
+            power_limit_watts: within(self.power_limit_watts, 10_000.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
