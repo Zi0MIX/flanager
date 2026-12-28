@@ -1321,6 +1321,18 @@ fn host_name(
 
 /// The agent's version, what it allows, and restarting it.
 fn agent_menu(ui: &mut Ui, s: &HostState, nav: &mut Vec<Nav>) {
+    let t = tokens();
+    // The bar is laid out from the right, so this comes after the button.
+    let (mode, color, tip) = if s.allow_actions {
+        ("RW", t.write, "Read-write: this agent can end processes")
+    } else {
+        (
+            "R",
+            t.ok,
+            "Read-only: this agent does not accept process actions",
+        )
+    };
+    crate::widgets::pill(ui, mode, color).on_hover_text(tip);
     let button = ui.button("Agent");
     egui::Popup::menu(&button).show(|ui| {
         let version: String = match &s.info {

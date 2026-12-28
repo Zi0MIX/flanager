@@ -550,7 +550,7 @@ pub fn hardware_tab(
         let addresses = &mut state.addresses;
         let wide = ui.available_width() >= 760.0;
         let three = ui.available_width() >= 1040.0;
-        spec_strip(ui, s, latest, d);
+        spec_strip(ui, s);
         ui.add_space(BLOCK_GAP - 2.0);
 
         let info = s.info.as_ref();
@@ -641,9 +641,9 @@ pub fn hardware_tab(
     state.offset = out.state.offset.y;
 }
 
-/// One line of facts that do not change while the host runs: system,
-/// kernel, platform, caches, agent and what it allows.
-fn spec_strip(ui: &mut Ui, s: &HostState, latest: Option<&HostSummary>, d: Option<&HostDetail>) {
+/// One line about the software of the host: system, kernel and agent. What
+/// belongs to a part of the machine is in that part's block.
+fn spec_strip(ui: &mut Ui, s: &HostState) {
     let t = tokens();
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
@@ -651,44 +651,12 @@ fn spec_strip(ui: &mut Ui, s: &HostState, latest: Option<&HostSummary>, d: Optio
     if let Some(i) = &s.info {
         facts.push(("OS", i.os_version.clone()));
         facts.push(("KERNEL", i.kernel_version.clone()));
-    }
-    if let Some(info) = d.and_then(|d| d.ryzen.as_deref()).map(|r| &r.info) {
-        if !info.socket.is_empty() {
-            facts.push(("SOCKET", info.socket.clone()));
-        }
-        if !info.chipset.is_empty() {
-            facts.push(("CHIPSET", info.chipset.clone()));
-        }
-        let cache: Vec<String> = ["L2", "L3"]
-            .into_iter()
-            .zip(&info.cache_kib[2..])
-            .filter_map(|(name, kib)| {
-                Some(format!(
-                    "{name} {}",
-                    ufmt::cap_short(u64::from((*kib)?) * 1024)
-                ))
-            })
-            .collect();
-        if !cache.is_empty() {
-            facts.push(("CACHE", cache.join(" ")));
-        }
-    }
-    if let Some(i) = &s.info {
         let agent = if s.is_local {
             "in-process".to_string()
         } else {
             i.agent_version.chars().take(24).collect()
         };
         facts.push(("AGENT", agent));
-    }
-    let actions = if s.allow_actions {
-        "enabled"
-    } else {
-        "read-only"
-    };
-    facts.push(("ACTIONS", actions.into()));
-    if let Some(l) = latest {
-        facts.push(("UP", ufmt::duration(l.uptime_secs)));
     }
     let mut job = egui::text::LayoutJob::default();
     for (i, (name, value)) in facts.iter().enumerate() {

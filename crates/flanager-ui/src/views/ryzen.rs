@@ -221,7 +221,7 @@ pub(super) fn cpu(
     }
     let info = &stats_.info;
     if !info.socket.is_empty() {
-        kv_line(ui, KEY_W, "Package", &info.socket);
+        kv_line(ui, KEY_W, "Socket", &info.socket);
     }
     if !info.chipset.is_empty() {
         kv_line(ui, KEY_W, "Chipset", &info.chipset);
