@@ -833,7 +833,7 @@ pub fn table(
                     ui.close();
                 }
                 ui.separator();
-                if blockers::button(ui, p, host) {
+                if blockers::button(ui, p, host, "Find blockers") {
                     action = Some(ProcAction::Inspect((p.pid, p.start_time_unix)));
                     ui.close();
                 }
@@ -883,7 +883,10 @@ fn kill_buttons(ui: &mut Ui, p: &ProcessRow, host: &HostCtx) -> Option<ProcActio
     } else {
         &[("Terminate…", false, false), ("Force kill…", true, true)]
     };
-    for &(label, force, danger) in buttons {
+    // Laid out from the right, the last button comes first.
+    let from_right = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    for n in 0..buttons.len() {
+        let (label, force, danger) = buttons[if from_right { buttons.len() - 1 - n } else { n }];
         let text = if danger && enabled {
             RichText::new(label).color(t.bad)
         } else {
@@ -897,6 +900,22 @@ fn kill_buttons(ui: &mut Ui, p: &ProcessRow, host: &HostCtx) -> Option<ProcActio
         }
     }
     out
+}
+
+/// The buttons that end a process and the one that inspects it, for a
+/// place other than this tab. Each is disabled with its reason when the
+/// host does not allow it now.
+pub fn action_buttons(
+    ui: &mut Ui,
+    p: &ProcessRow,
+    host: &HostCtx,
+    inspect: &str,
+) -> Option<ProcAction> {
+    let mut action = kill_buttons(ui, p, host);
+    if blockers::button(ui, p, host, inspect) {
+        action = Some(ProcAction::Inspect((p.pid, p.start_time_unix)));
+    }
+    action
 }
 
 /// Strip under the table for the selected process. Returns an action and
@@ -970,7 +989,7 @@ pub fn inspector(
             if let Some(a) = kill_buttons(ui, p, host) {
                 action = Some(a);
             }
-            if blockers::button(ui, p, host) {
+            if blockers::button(ui, p, host, "Find blockers") {
                 action = Some(ProcAction::Inspect(key));
             }
             if ui.button("Copy command").clicked() {

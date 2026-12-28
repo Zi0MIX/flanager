@@ -14,11 +14,11 @@ pub struct Tokens {
     pub dark: bool,
     /// Window and table body.
     pub bg: Color32,
-    /// Sidebar, top bar, section cards.
+    /// Sidebar and other docked surfaces.
     pub panel: Color32,
-    /// Menus, dialogs.
+    /// Bars, footers, menus and dialogs.
     pub raised: Color32,
-    /// Text inputs and meter tracks.
+    /// Text inputs, plots and meter tracks.
     pub inset: Color32,
     /// Alternate table row.
     pub stripe: Color32,
@@ -53,22 +53,24 @@ const fn c(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
+/// A darkroom palette: near-black surfaces one step apart, so that hairlines
+/// and figures carry the structure and the metric hues stand out.
 pub const DARK: Tokens = Tokens {
     dark: true,
-    bg: c(0x11171D),
-    panel: c(0x192229),
-    raised: c(0x222E37),
-    inset: c(0x0D1318),
-    stripe: c(0x151D24),
-    hover: c(0x24313B),
-    separator: c(0x2C3943),
-    outline: c(0x647986),
-    text: c(0xF0F5F7),
-    text2: c(0xC5D1D8),
-    muted: c(0x8FA0AC),
-    faint: c(0x55646F),
+    bg: c(0x0B0E12),
+    panel: c(0x0F1318),
+    raised: c(0x12171D),
+    inset: c(0x080B0E),
+    stripe: c(0x0D1116),
+    hover: c(0x18212A),
+    separator: c(0x1E2630),
+    outline: c(0x4E606E),
+    text: c(0xECF2F5),
+    text2: c(0xBCC9D1),
+    muted: c(0x8496A3),
+    faint: c(0x4C5B66),
     accent: c(0x61DECF),
-    selected: c(0x203A41),
+    selected: c(0x162930),
     ok: c(0x7BDCA2),
     warn: c(0xF4C46C),
     bad: c(0xFF9292),
@@ -164,8 +166,8 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     v.window_stroke = Stroke::new(1.0_f32, t.outline);
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
-    v.window_corner_radius = CornerRadius::same(5);
-    v.menu_corner_radius = CornerRadius::same(4);
+    v.window_corner_radius = CornerRadius::same(3);
+    v.menu_corner_radius = CornerRadius::same(3);
     v.extreme_bg_color = t.inset;
     v.faint_bg_color = t.stripe;
     v.code_bg_color = t.inset;
@@ -175,7 +177,7 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     v.selection.bg_fill = t.selected;
     v.selection.stroke = Stroke::new(1.0_f32, t.accent);
     v.override_text_color = None;
-    let radius = CornerRadius::same(3);
+    let radius = CornerRadius::same(2);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.panel;
     w.noninteractive.weak_bg_fill = t.panel;
@@ -224,10 +226,10 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
             ),
         ]
         .into();
-        s.spacing.item_spacing = Vec2::new(8.0, 4.0);
-        s.spacing.button_padding = Vec2::new(8.0, 3.0);
-        s.spacing.interact_size.y = 24.0;
-        s.spacing.window_margin = egui::Margin::same(14);
+        s.spacing.item_spacing = Vec2::new(6.0, 3.0);
+        s.spacing.button_padding = Vec2::new(7.0, 2.0);
+        s.spacing.interact_size.y = 22.0;
+        s.spacing.window_margin = egui::Margin::same(12);
         s.spacing.menu_margin = egui::Margin::same(6);
         s.interaction.selectable_labels = false;
     });

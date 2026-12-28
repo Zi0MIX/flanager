@@ -1,6 +1,6 @@
-//! The Overview tab: aligned history rows on one shared time axis, and a
-//! workload column with the top processes, the fullest mounts and the
-//! per-core strip.
+//! The Overview tab: trace bands on one shared time axis beside the
+//! hardware's vital signs, over a dock with the busiest processes, the
+//! containers and what needs attention.
 //!
 //! Traces are built once per new sample (keyed by the host's history
 //! revision, the span and the plot width) as at most two points per time
@@ -12,14 +12,14 @@ use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use flanager_proto::{HostDetail, HostStaticInfo, HostSummary, ProcessContext, ProcessRow};
 
-use crate::attention::{self, Severity};
-use crate::processes::ProcCol;
+use crate::attention::{self, Finding, Severity, Target};
+use crate::processes::{self, HostCtx, ProcAction, ProcCol, ProcKey};
 use crate::theme::tokens;
 use crate::ufmt;
 use crate::views;
 use crate::widgets::{
-    link_button, mono_font, paint_pill, paint_text, paint_trace, prop_font, segmented,
-    severity_color,
+    LINE, block_title, cell_text, link_button, matrix, mcol, mono_font, paint_meter, paint_pill,
+    paint_text, paint_trace, prop_font, severity_color, stats, tab_strip,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,9 +64,9 @@ impl Metric {
             Metric::Cpu => "CPU",
             Metric::Ram => "RAM",
             Metric::Gpu => "GPU",
-            Metric::GpuMem => "GPU mem",
-            Metric::Net => "Network",
-            Metric::Disk => "Disk",
+            Metric::GpuMem => "VRAM",
+            Metric::Net => "NET",
+            Metric::Disk => "DISK",
         }
     }
 
@@ -168,6 +168,59 @@ pub enum OverviewAction {
         sort: ProcCol,
     },
     Hardware,
+    /// Go where a finding points.
+    Follow(Target),
+    /// Something asked of a process or a container in the dock.
+    Proc(ProcAction),
+}
+
+/// What the dock under the traces lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dock {
+    Processes,
+    Containers,
+    Alerts,
+}
+
+const DOCKS: [Dock; 3] = [Dock::Processes, Dock::Containers, Dock::Alerts];
+
+/// Processes the dock ranks at most; it shows as many as fit.
+const TOP: usize = 16;
+
+/// A process of the dock with its cells, formatted once per sample.
+struct TopRow {
+    idx: usize,
+    pid: String,
+    /// CPU, RAM, GPU, GPU memory and disk I/O.
+    text: [String; 5],
+    /// Measured zeros and missing readings, painted dim.
+    zero: [bool; 5],
+}
+
+impl TopRow {
+    fn new(idx: usize, p: &ProcessRow) -> Self {
+        let io = p.disk_read_bps.zip(p.disk_write_bps);
+        Self {
+            idx,
+            pid: p.pid.to_string(),
+            text: [
+                ufmt::pct(p.cpu_pct),
+                ufmt::cap_short(p.mem_rss_bytes),
+                ufmt::opt(p.gpu_pct, ufmt::pct),
+                ufmt::opt(p.gpu_vram_bytes, ufmt::cap_short),
+                ufmt::opt(io, |(r, w)| {
+                    format!("{} / {}", ufmt::rate_short(r), ufmt::rate_short(w))
+                }),
+            ],
+            zero: [
+                p.cpu_pct < 0.05,
+                p.mem_rss_bytes == 0,
+                p.gpu_pct.is_none_or(|g| g < 0.05),
+                p.gpu_vram_bytes.is_none_or(|v| v == 0),
+                io.is_none_or(|(r, w)| r + w == 0),
+            ],
+        }
+    }
 }
 
 /// Everything the Overview draws for one host.
@@ -187,13 +240,22 @@ pub struct Input<'a> {
     pub live: bool,
     pub ram_level: Option<Severity>,
     pub gpu_mem_level: Option<Severity>,
+    /// What needs attention on this host now.
+    pub alerts: &'a [Finding],
+    /// What may be done to its processes.
+    pub host: &'a HostCtx,
+    pub is_local: bool,
+    pub allow_actions: bool,
 }
 
 pub struct OverviewState {
     pub span: Span,
     pub top: TopMetric,
+    pub dock: Dock,
+    /// The process picked in the dock, for its buttons.
+    pub picked: Option<ProcKey>,
     traces: Option<TraceSet>,
-    top_cache: Option<(Arc<HostDetail>, TopMetric, Vec<usize>)>,
+    top_cache: Option<(Arc<HostDetail>, TopMetric, Vec<TopRow>)>,
 }
 
 impl Default for OverviewState {
@@ -201,6 +263,8 @@ impl Default for OverviewState {
         Self {
             span: Span::Min5,
             top: TopMetric::Cpu,
+            dock: Dock::Processes,
+            picked: None,
             traces: None,
             top_cache: None,
         }
@@ -344,7 +408,7 @@ impl OverviewState {
         self.traces.as_ref().expect("built above")
     }
 
-    fn top_rows(&mut self, d: &Arc<HostDetail>) -> &[usize] {
+    fn top_rows(&mut self, d: &Arc<HostDetail>) -> &[TopRow] {
         let metric = self.top;
         let fresh = self
             .top_cache
@@ -355,12 +419,16 @@ impl OverviewState {
                 .filter(|&i| metric.key(&d.processes[i]) > 0.0)
                 .collect();
             let by = |i: &usize| metric.key(&d.processes[*i]);
-            if idx.len() > 5 {
-                idx.select_nth_unstable_by(4, |a, b| by(b).total_cmp(&by(a)));
-                idx.truncate(5);
+            if idx.len() > TOP {
+                idx.select_nth_unstable_by(TOP - 1, |a, b| by(b).total_cmp(&by(a)));
+                idx.truncate(TOP);
             }
             idx.sort_by(|a, b| by(b).total_cmp(&by(a)));
-            self.top_cache = Some((d.clone(), metric, idx));
+            let rows = idx
+                .into_iter()
+                .map(|i| TopRow::new(i, &d.processes[i]))
+                .collect();
+            self.top_cache = Some((d.clone(), metric, rows));
         }
         &self.top_cache.as_ref().expect("set above").2
     }
@@ -416,7 +484,7 @@ fn build_set(inp: &Input<'_>, key: TraceKey) -> TraceSet {
     }
 }
 
-/// Column widths inside a history row.
+/// Column widths inside a trace band.
 struct RowGeom {
     label: f32,
     current: f32,
@@ -427,9 +495,9 @@ struct RowGeom {
 impl RowGeom {
     fn for_width(w: f32) -> Self {
         Self {
-            label: 76.0,
-            current: 104.0,
-            peak: if w >= 560.0 { 80.0 } else { 0.0 },
+            label: 52.0,
+            current: 96.0,
+            peak: if w >= 520.0 { 66.0 } else { 0.0 },
             gap: 8.0,
         }
     }
@@ -441,84 +509,74 @@ impl RowGeom {
     }
 }
 
+/// Height of the time axis under the traces.
+const AXIS_H: f32 = 18.0;
+/// Height of a line in the dock.
+const DOCK_ROW: f32 = 21.0;
+/// Height of the dock's tabs.
+const DOCK_TABS: f32 = 26.0;
+
+/// A part of the tab, with its own clip so that nothing spills over the
+/// hairlines between the parts.
+fn region(ui: &mut Ui, id: &str, rect: Rect) -> Ui {
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
+}
+
 pub fn show(ui: &mut Ui, st: &mut OverviewState, inp: &Input<'_>) -> Option<OverviewAction> {
     let mut action = None;
-    let avail = ui.available_size();
-    if avail.x < 820.0 {
+    let avail = ui.available_rect_before_wrap();
+    if avail.width() < 820.0 || avail.height() < 380.0 {
         egui::ScrollArea::vertical()
             .id_salt("overview-stack")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let h = 6.0 * 56.0 + 48.0;
+                let h = 6.0 * 46.0 + AXIS_H;
                 history(ui, st, inp, h, &mut action);
-                ui.add_space(16.0);
-                top_processes(ui, st, inp, &mut action);
-                ui.add_space(12.0);
-                storage(ui, inp, &mut action);
-                ui.add_space(12.0);
-                cores(ui, inp, 4);
+                ui.add_space(8.0);
+                vitals(ui, inp, &mut action);
+                ui.add_space(8.0);
+                crate::widgets::hairline(ui);
+                let size = Vec2::new(ui.available_width(), DOCK_TABS + 19.0 + 8.0 * DOCK_ROW);
+                ui.allocate_ui(size, |ui| {
+                    ui.set_min_size(size);
+                    dock(ui, st, inp, &mut action)
+                });
             });
         return action;
     }
-    let three = avail.x >= 1700.0;
-    let right_w = if avail.x >= 1250.0 { 424.0 } else { 384.0 };
-    let cols = if three { 2.0 } else { 1.0 };
-    let hist_w = (avail.x - cols * (right_w + 16.0)).min(1120.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(hist_w, avail.y),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(hist_w);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                history(ui, st, inp, avail.y, &mut action);
-            },
-        );
-        ui.add_space(16.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(right_w, avail.y),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(right_w);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                top_processes(ui, st, inp, &mut action);
-                if !three {
-                    ui.add_space(14.0);
-                    storage(ui, inp, &mut action);
-                    if ui.available_height() >= 90.0 {
-                        ui.add_space(14.0);
-                        let rows = ((ui.available_height() - 30.0) / 25.0).floor() as usize;
-                        cores(ui, inp, rows.clamp(1, 4));
-                    }
-                }
-            },
-        );
-        if three {
-            ui.add_space(16.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, avail.y),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(right_w);
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    storage(ui, inp, &mut action);
-                    ui.add_space(14.0);
-                    cores(ui, inp, 8);
-                },
-            );
-        }
-    });
-    action
-}
-
-fn block_header(ui: &mut Ui, title: &str, add_right: impl FnOnce(&mut Ui)) {
+    // Traces and vitals side by side over the dock, divided by hairlines.
+    let dock_h = (avail.height() * 0.36).clamp(150.0, 340.0).round();
+    let split = avail.bottom() - dock_h;
+    let vitals_w = (avail.width() * 0.4).clamp(300.0, 560.0).round();
+    let divider = avail.right() - vitals_w - 8.0;
     let t = tokens();
-    ui.horizontal(|ui| {
-        ui.set_height(24.0);
-        ui.label(egui::RichText::new(title).size(13.5).color(t.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_right);
-    });
+    let line = Stroke::new(1.0_f32, t.separator);
+    ui.painter().hline(avail.x_range(), split + 0.5, line);
+    ui.painter().vline(divider + 0.5, avail.top()..=split, line);
+    let traces = Rect::from_min_max(avail.min, Pos2::new(divider - 8.0, split - 4.0));
+    history(
+        &mut region(ui, "traces", traces),
+        st,
+        inp,
+        traces.height(),
+        &mut action,
+    );
+    let side = Rect::from_min_max(
+        Pos2::new(divider + 9.0, avail.top()),
+        Pos2::new(avail.right(), split - 2.0),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("vitals")
+        .auto_shrink([false, false])
+        .show(&mut region(ui, "vitals", side), |ui| {
+            vitals(ui, inp, &mut action)
+        });
+    let below = Rect::from_min_max(Pos2::new(avail.left(), split + 1.0), avail.max);
+    dock(&mut region(ui, "dock", below), st, inp, &mut action);
+    ui.allocate_rect(avail, Sense::hover());
+    action
 }
 
 fn history(
@@ -532,50 +590,18 @@ fn history(
     let w = ui.available_width();
     let geom = RowGeom::for_width(w);
     let Some(latest) = inp.latest else {
-        block_header(ui, "History", |_| {});
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.label(egui::RichText::new("Waiting for the first sample…").color(t.muted));
         return;
     };
-
-    // Header: title, coverage, span selector, peak heading.
-    let span_idx = match st.span {
-        Span::Min1 => 0,
-        Span::Min5 => 1,
-        Span::All => 2,
-    };
-    let mut new_span = None;
-    let coverage_note = st.traces.as_ref().and_then(|ts| {
-        (st.span != Span::All && ts.coverage_secs + 2 < ts.span_secs)
-            .then(|| format!("{} collected", ufmt::duration(ts.coverage_secs)))
-    });
-    ui.horizontal(|ui| {
-        ui.set_height(28.0);
-        ui.label(egui::RichText::new("History").size(13.5).color(t.text));
-        if let Some(c) = &coverage_note {
-            ui.label(egui::RichText::new(c).size(11.5).color(t.muted));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if geom.peak > 0.0 {
-                ui.add_sized(
-                    [geom.peak - 6.0, 20.0],
-                    egui::Label::new(egui::RichText::new("Peak").size(11.0).color(t.muted)),
-                );
-            }
-            if let Some(i) = segmented(ui, &["1m", "5m", "All"], span_idx) {
-                new_span = Some([Span::Min1, Span::Min5, Span::All][i]);
-            }
-        });
-    });
-    if let Some(s) = new_span {
-        st.span = s;
-    }
+    ui.spacing_mut().item_spacing.y = 0.0;
 
     // Plot width decides the bucket count.
     let probe = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 10.0));
     let px = geom.plot_x(probe);
     let buckets = (((px.end() - px.start()) / 2.0) as usize).clamp(32, 256);
     let selected_top = st.top;
+    let whole = st.span == Span::All;
     let set = st.traces(inp, buckets);
     let rows: Vec<Metric> = METRICS
         .iter()
@@ -588,8 +614,10 @@ fn history(
         })
         .collect();
     let n = rows.len().max(1) as f32;
-    let row_h = ((height - 28.0 - 22.0) / n).clamp(44.0, 80.0);
+    let row_h = ((height - AXIS_H) / n).floor().clamp(34.0, 84.0);
+    let two_lines = row_h >= 42.0;
     let span_secs = set.span_secs;
+    let coverage = (!whole && set.coverage_secs + 2 < span_secs).then_some(set.coverage_secs);
     let mut clicked_metric = None;
 
     for (k, m) in rows.iter().enumerate() {
@@ -614,7 +642,7 @@ fn history(
                 Stroke::new(1.0_f32, t.separator),
             );
         }
-        paint_history_row(p, rect, &geom, *m, trace, inp, latest);
+        paint_history_row(p, rect, &geom, *m, trace, inp, latest, two_lines);
 
         let plot = plot_rect(rect, &geom);
         let resp = if let Some(pos) = resp.hover_pos().filter(|p| plot.contains(*p)) {
@@ -630,7 +658,7 @@ fn history(
                 ui.painter().vline(
                     sx,
                     plot.y_range(),
-                    Stroke::new(1.0_f32, t.outline.gamma_multiply(0.6)),
+                    Stroke::new(1.0_f32, t.outline.gamma_multiply(0.8)),
                 );
                 let v = y * trace.scale;
                 let ago = ((1.0 - x) * span_secs as f32).round() as u64;
@@ -651,7 +679,7 @@ fn history(
         } else {
             resp.on_hover_text(match m {
                 Metric::Net => "Click for interfaces in Hardware",
-                _ => "Click to rank processes by this",
+                _ => "Click to rank the processes below by this",
             })
         };
         if resp.clicked() {
@@ -660,52 +688,69 @@ fn history(
     }
 
     // Shared time axis under the plots.
-    let (axis, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+    let (axis, _) = ui.allocate_exact_size(Vec2::new(w, AXIS_H), Sense::hover());
     let pr = plot_rect(axis, &geom);
     let p = ui.painter();
-    let font = mono_font(10.5);
-    let left = format!("-{}", ufmt::duration(span_secs));
-    let mid = format!("-{}", ufmt::duration(span_secs / 2));
+    let font = mono_font(10.0);
     let end = if inp.live && !inp.paused {
         "now"
     } else {
         "last sample"
     };
     let y = axis.top() + 9.0;
-    p.text(
-        Pos2::new(pr.left(), y),
-        Align2::LEFT_CENTER,
-        left,
-        font.clone(),
-        t.muted,
-    );
-    p.text(
-        Pos2::new(pr.center().x, y),
-        Align2::CENTER_CENTER,
-        mid,
-        font.clone(),
-        t.muted,
-    );
-    p.text(
-        Pos2::new(pr.right(), y),
-        Align2::RIGHT_CENTER,
-        end,
-        font,
-        t.muted,
-    );
+    let marks = [
+        (
+            pr.left(),
+            Align2::LEFT_CENTER,
+            format!("-{}", ufmt::duration(span_secs)),
+        ),
+        (
+            pr.center().x,
+            Align2::CENTER_CENTER,
+            format!("-{}", ufmt::duration(span_secs / 2)),
+        ),
+        (pr.right(), Align2::RIGHT_CENTER, end.to_string()),
+    ];
+    for (x, align, text) in marks {
+        p.text(Pos2::new(x, y), align, text, font.clone(), t.muted);
+    }
+    if let Some(secs) = coverage {
+        paint_text(
+            p,
+            Pos2::new(axis.left() + 8.0, y),
+            Align2::LEFT_CENTER,
+            &format!("{} collected", ufmt::duration(secs)),
+            font.clone(),
+            t.muted,
+            pr.left() - axis.left() - 12.0,
+        );
+    }
+    if geom.peak > 0.0 {
+        p.text(
+            Pos2::new(axis.right() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            "peak",
+            font,
+            t.muted,
+        );
+    }
 
     if let Some(m) = clicked_metric {
         match m.top() {
-            Some(top) => st.top = top,
+            Some(top) => {
+                st.top = top;
+                st.dock = Dock::Processes;
+            }
             None => *action = Some(OverviewAction::Hardware),
         }
     }
 }
 
 fn plot_rect(row: Rect, g: &RowGeom) -> Rect {
-    Rect::from_x_y_ranges(g.plot_x(row), row.y_range().shrink(8.0))
+    Rect::from_x_y_ranges(g.plot_x(row), row.y_range().shrink(5.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_history_row(
     p: &egui::Painter,
     rect: Rect,
@@ -714,10 +759,15 @@ fn paint_history_row(
     trace: &Trace,
     inp: &Input<'_>,
     s: &HostSummary,
+    two_lines: bool,
 ) {
     let t = tokens();
     let cy = rect.center().y;
-    let (l1, l2) = (cy - 8.0, cy + 9.0);
+    let (l1, l2) = if two_lines {
+        (cy - 8.0, cy + 8.0)
+    } else {
+        (cy, cy)
+    };
     let d = inp.detail.map(|d| d.as_ref());
     let busiest_gpu = d.and_then(|d| {
         d.gpus.iter().max_by(|a, b| {
@@ -728,50 +778,44 @@ fn paint_history_row(
     });
 
     // Label column.
-    let lx = rect.left() + 10.0;
+    let lx = rect.left() + 8.0;
     paint_text(
         p,
         Pos2::new(lx, l1),
         Align2::LEFT_CENTER,
         m.label(),
-        prop_font(12.5),
-        t.text,
-        g.label - 10.0,
+        prop_font(11.5),
+        m.color(),
+        g.label - 8.0,
     );
-    let label2 = match m {
-        Metric::Cpu => s.cpu_temp_c.map(ufmt::temp).unwrap_or_default(),
-        Metric::Ram => {
-            if s.swap_used_bytes > 0 {
-                format!("swap {}", ufmt::cap_short(s.swap_used_bytes))
-            } else {
-                String::new()
+    if two_lines {
+        let label2 = match m {
+            Metric::Cpu => s.cpu_temp_c.map(ufmt::temp).unwrap_or_default(),
+            Metric::Ram => {
+                if s.swap_used_bytes > 0 {
+                    format!("sw {}", ufmt::cap_short(s.swap_used_bytes))
+                } else {
+                    String::new()
+                }
             }
-        }
-        Metric::Gpu => busiest_gpu
-            .map(|g| {
-                let mut parts = Vec::new();
-                if let Some(c) = g.temp_c {
-                    parts.push(format!("{c:.0}°C"));
-                }
-                if let Some(w) = g.power_watts {
-                    parts.push(format!("{w:.0}W"));
-                }
-                parts.join(" ")
-            })
-            .unwrap_or_default(),
-        Metric::GpuMem => String::new(),
-        Metric::Net => "RX / TX".into(),
-        Metric::Disk => "R / W".into(),
-    };
-    paint_text(
-        p,
-        Pos2::new(lx, l2),
-        Align2::LEFT_CENTER,
-        &label2,
-        mono_font(10.5),
-        t.muted,
-        g.label - 10.0,
-    );
+            Metric::Gpu => busiest_gpu
+                .and_then(|g| g.temp_c)
+                .map(ufmt::temp)
+                .unwrap_or_default(),
+            Metric::GpuMem => String::new(),
+            Metric::Net => "rx / tx".into(),
+            Metric::Disk => "r / w".into(),
+        };
+        paint_text(
+            p,
+            Pos2::new(lx, l2),
+            Align2::LEFT_CENTER,
+            &label2,
+            mono_font(10.0),
+            t.muted,
+            g.label - 8.0,
+        );
+    }
 
     // Current reading.
     let cx = rect.left() + g.label + g.current;
@@ -784,6 +828,7 @@ fn paint_history_row(
     let (v1, v1_color) = match value {
         Some(v) if m.is_pct() => (ufmt::pct(v), level.map_or(t.text, severity_color)),
         Some(v) => (ufmt::rate(v as u64), t.text),
+        None if m == Metric::Gpu && d.is_some_and(views::gpus_asleep) => ("zzz".into(), t.muted),
         None => (ufmt::MISSING.into(), t.faint),
     };
     paint_text(
@@ -791,62 +836,64 @@ fn paint_history_row(
         Pos2::new(cx, l1),
         Align2::RIGHT_CENTER,
         &v1,
-        mono_font(16.0),
+        mono_font(if two_lines { 15.0 } else { 13.0 }),
         v1_color,
         g.current,
     );
-    let v2 = match m {
-        Metric::Cpu => match (s.load_avg_1m, inp.info) {
-            (Some(l), _) => format!("load {l:.2}"),
-            (None, Some(i)) => format!("{} logical", i.logical_cores),
-            _ => String::new(),
-        },
-        Metric::Ram => inp
-            .mem_total
-            .map(|tot| ufmt::cap_pair_short(s.mem_used_bytes, tot))
-            .unwrap_or_default(),
-        Metric::Gpu => {
-            // Added up like the load above it.
-            let un: f32 = d.map_or(0.0, |d| {
-                d.gpus.iter().filter_map(|g| g.unattributed_util_pct).sum()
-            });
-            match s.gpu_load() {
-                _ if un >= 1.0 => format!("unattr. {}", ufmt::pct(un)),
-                Some(l) if l.cards > 1 => format!("{} cards", l.cards),
-                _ => busiest_gpu.map(|g| short_gpu(&g.name)).unwrap_or_default(),
+    if two_lines {
+        let v2 = match m {
+            Metric::Cpu => match (s.load_avg_1m, inp.info) {
+                (Some(l), _) => format!("load {l:.2}"),
+                (None, Some(i)) => format!("{} logical", i.logical_cores),
+                _ => String::new(),
+            },
+            Metric::Ram => inp
+                .mem_total
+                .map(|tot| ufmt::cap_pair_short(s.mem_used_bytes, tot))
+                .unwrap_or_default(),
+            Metric::Gpu => {
+                // Added up like the load above it.
+                let un: f32 = d.map_or(0.0, |d| {
+                    d.gpus.iter().filter_map(|g| g.unattributed_util_pct).sum()
+                });
+                match s.gpu_load() {
+                    _ if un >= 1.0 => format!("unattr. {}", ufmt::pct(un)),
+                    Some(l) if l.cards > 1 => format!("{} cards", l.cards),
+                    _ => busiest_gpu.map(|g| short_gpu(&g.name)).unwrap_or_default(),
+                }
             }
-        }
-        Metric::GpuMem => gpu_mem(s)
-            .map(|(u, tot)| ufmt::cap_pair_short(u, tot))
-            .unwrap_or_default(),
-        Metric::Net => format!(
-            "{} / {}",
-            ufmt::rate_short(s.net_rx_bps),
-            ufmt::rate_short(s.net_tx_bps)
-        ),
-        Metric::Disk => format!(
-            "{} / {}",
-            ufmt::rate_short(s.disk_read_bps),
-            ufmt::rate_short(s.disk_write_bps)
-        ),
-    };
-    paint_text(
-        p,
-        Pos2::new(cx, l2),
-        Align2::RIGHT_CENTER,
-        &v2,
-        mono_font(11.0),
-        t.muted,
-        g.current,
-    );
+            Metric::GpuMem => gpu_mem(s)
+                .map(|(u, tot)| ufmt::cap_pair_short(u, tot))
+                .unwrap_or_default(),
+            Metric::Net => format!(
+                "{} / {}",
+                ufmt::rate_short(s.net_rx_bps),
+                ufmt::rate_short(s.net_tx_bps)
+            ),
+            Metric::Disk => format!(
+                "{} / {}",
+                ufmt::rate_short(s.disk_read_bps),
+                ufmt::rate_short(s.disk_write_bps)
+            ),
+        };
+        paint_text(
+            p,
+            Pos2::new(cx, l2),
+            Align2::RIGHT_CENTER,
+            &v2,
+            mono_font(10.5),
+            t.muted,
+            g.current,
+        );
+    }
 
     // Plot.
     let plot = plot_rect(rect, g);
-    p.rect_filled(plot, 2, t.inset);
+    p.rect_filled(plot, 0, t.inset);
     p.hline(
         plot.x_range(),
         plot.center().y,
-        Stroke::new(1.0_f32, t.separator.gamma_multiply(0.5)),
+        Stroke::new(1.0_f32, t.separator.gamma_multiply(0.6)),
     );
     if m.is_pct()
         && let Some(warn) = match m {
@@ -877,7 +924,7 @@ fn paint_history_row(
     let color = m.color();
     paint_trace(p, &pts, color);
     if let Some(Some(last)) = pts.last() {
-        p.circle_filled(*last, 2.5, color);
+        p.circle_filled(*last, 2.0, color);
     }
 
     // Peak.
@@ -896,24 +943,26 @@ fn paint_history_row(
             Pos2::new(px, l1),
             Align2::RIGHT_CENTER,
             &pk,
-            mono_font(12.5),
+            mono_font(12.0),
             t.text2,
             g.peak,
         );
-        paint_text(
-            p,
-            Pos2::new(px, l2),
-            Align2::RIGHT_CENTER,
-            &pk2,
-            mono_font(10.5),
-            t.faint,
-            g.peak,
-        );
+        if two_lines {
+            paint_text(
+                p,
+                Pos2::new(px, l2),
+                Align2::RIGHT_CENTER,
+                &pk2,
+                mono_font(10.0),
+                t.faint,
+                g.peak,
+            );
+        }
     }
 }
 
 /// "NVIDIA GeForce RTX 4070 Laptop GPU" -> "RTX 4070 Laptop".
-fn short_gpu(name: &str) -> String {
+pub fn short_gpu(name: &str) -> String {
     let mut s = name.to_string();
     for junk in [
         "NVIDIA ",
@@ -936,164 +985,455 @@ fn short_gpu(name: &str) -> String {
     }
 }
 
-fn top_processes(
+/// The hardware's vital signs beside the traces: processor, graphics
+/// cards, the fullest mounts, and what the agent allows. Every reading has
+/// its place whether or not the host reports it.
+fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
+    let t = tokens();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let d = inp.detail.map(|d| d.as_ref());
+    let cpu = views::CpuVitals::of(inp.latest, d);
+    block_title(
+        ui,
+        "CPU",
+        inp.info.map_or("", |i| i.cpu_model.as_str()),
+        false,
+    );
+    stats(
+        ui,
+        &[
+            ("TEMP", cpu.temp_text(), cpu.temp_color()),
+            (
+                "POWER",
+                ufmt::opt(cpu.watts, |w| format!("{w:.1} W")),
+                t.text,
+            ),
+            (
+                "CLOCK",
+                ufmt::opt(cpu.mhz, |m| format!("{:.2} GHz", m / 1000.0)),
+                t.text,
+            ),
+            (
+                "VCORE",
+                ufmt::opt(cpu.volts, |v| format!("{v:.3} V")),
+                t.text,
+            ),
+        ],
+    );
+    views::core_bars(ui, d.map_or(&[], |d| &d.cpu_per_core_pct), 24.0);
+    ui.add_space(6.0);
+
+    if let Some(d) = d.filter(|d| !d.gpus.is_empty()) {
+        let asleep = views::gpus_asleep(d);
+        let load = |g: &flanager_proto::GpuStats| match g.util_pct {
+            Some(v) => ufmt::pct(v),
+            None if asleep => "zzz".into(),
+            None => ufmt::MISSING.into(),
+        };
+        let vram = |g: &flanager_proto::GpuStats| {
+            g.vram_used_bytes.zip(g.vram_total_bytes.filter(|t| *t > 0))
+        };
+        let hot = |g: &flanager_proto::GpuStats| {
+            g.temp_c
+                .map_or(t.text, |c| views::capacity_color(c, 80.0, 90.0, t.text))
+        };
+        if let [g] = d.gpus.as_slice() {
+            block_title(ui, "GPU", &short_gpu(&g.name), false);
+            stats(
+                ui,
+                &[
+                    ("LOAD", load(g), t.text),
+                    ("TEMP", ufmt::opt(g.temp_c, ufmt::temp), hot(g)),
+                    (
+                        "POWER",
+                        ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
+                        t.text,
+                    ),
+                    (
+                        "VRAM",
+                        ufmt::opt(vram(g), |(u, tot)| ufmt::cap_pair_short(u, tot)),
+                        t.text,
+                    ),
+                ],
+            );
+            let (bar, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+            let frac = vram(g).map_or(0.0, |(u, tot)| u as f32 / tot as f32);
+            paint_meter(
+                ui.painter(),
+                bar.shrink2(Vec2::new(0.0, 1.0)),
+                frac,
+                views::capacity_color(frac * 100.0, attention::GPU_MEM_WARN, 101.0, t.gpu_mem),
+            );
+        } else {
+            block_title(ui, "GPU", &format!("{} cards", d.gpus.len()), false);
+            let cols = [
+                mcol("CARD", 0.0, false),
+                mcol("LOAD", 46.0, true),
+                mcol("TEMP", 48.0, true),
+                mcol("W", 40.0, true),
+                mcol("VRAM", 84.0, true),
+            ];
+            matrix(ui, &cols, d.gpus.len().min(8), 1, LINE, |p, i, k, cell| {
+                let g = &d.gpus[i];
+                let (text, color) = match k {
+                    0 => (short_gpu(&g.name), t.text),
+                    1 => (load(g), t.text),
+                    2 => (ufmt::opt(g.temp_c, ufmt::temp), hot(g)),
+                    3 => (ufmt::opt(g.power_watts, |w| format!("{w:.0}")), t.text2),
+                    _ => (
+                        ufmt::opt(vram(g), |(u, tot)| ufmt::cap_pair_short(u, tot)),
+                        t.text2,
+                    ),
+                };
+                cell_text(p, cell, cols[k].right, &text, color);
+            });
+        }
+        ui.add_space(6.0);
+    }
+
+    if block_title(ui, "Storage", "open Hardware", true).clicked() {
+        *action = Some(OverviewAction::Hardware);
+    }
+    match d {
+        None => {
+            ui.label(egui::RichText::new("Appears once detail arrives.").color(t.muted));
+        }
+        Some(d) => {
+            let mounts = views::mounts_by_fill(d, true);
+            if mounts.is_empty() {
+                ui.label(egui::RichText::new("No mounts reported.").color(t.muted));
+            }
+            for (pct, m) in mounts.into_iter().take(4) {
+                views::mount_row(ui, pct, m);
+            }
+        }
+    }
+    ui.add_space(6.0);
+
+    block_title(ui, "Endpoint", "", false);
+    let version = match inp.info {
+        Some(_) if inp.is_local => "in-process".to_string(),
+        Some(i) => i.agent_version.chars().take(24).collect(),
+        None => ufmt::MISSING.into(),
+    };
+    stats(
+        ui,
+        &[
+            (
+                "LINK",
+                if inp.is_local { "local" } else { "mTLS 1.3" }.into(),
+                t.text,
+            ),
+            if inp.allow_actions {
+                ("ACTIONS", "enabled".into(), t.warn)
+            } else {
+                ("ACTIONS", "read-only".into(), t.text)
+            },
+            ("AGENT", version, t.text),
+        ],
+    );
+}
+
+/// The live dock under the traces: the busiest processes, the containers,
+/// or what needs attention.
+fn dock(ui: &mut Ui, st: &mut OverviewState, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
+    let t = tokens();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let d = inp.detail;
+    let picked = st.picked.and_then(|key| {
+        d?.processes
+            .iter()
+            .find(|p| (p.pid, p.start_time_unix) == key)
+    });
+    ui.horizontal(|ui| {
+        ui.set_height(DOCK_TABS);
+        let count = |n: Option<usize>| n.map(|n| n.to_string());
+        let labels = [
+            ("Top processes", count(d.map(|d| d.processes.len()))),
+            ("Containers", count(d.map(|d| d.containers.len()))),
+            ("Alerts", count(Some(inp.alerts.len()))),
+        ];
+        let at = DOCKS.iter().position(|x| *x == st.dock).unwrap_or(0);
+        if let Some(i) = tab_strip(ui, &labels, at, DOCK_TABS) {
+            st.dock = DOCKS[i];
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if st.dock != Dock::Processes {
+                return;
+            }
+            let Some(d) = d else {
+                return;
+            };
+            ui.add_space(2.0);
+            match picked {
+                Some(p) => {
+                    if let Some(a) = processes::action_buttons(ui, p, inp.host, "Inspect") {
+                        *action = Some(OverviewAction::Proc(a));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} · {}", p.name, p.pid))
+                                .font(mono_font(11.0))
+                                .color(t.muted),
+                        )
+                        .truncate(),
+                    );
+                }
+                None => {
+                    let all = format!("All {} processes", d.processes.len());
+                    if link_button(ui, &all).clicked() {
+                        *action = Some(OverviewAction::AllProcesses {
+                            sort: st.top.sort_col(),
+                        });
+                    }
+                    if ui.available_width() > 260.0 {
+                        ui.label(
+                            egui::RichText::new("Select a process to inspect or end it")
+                                .size(11.5)
+                                .color(t.faint),
+                        );
+                    }
+                }
+            }
+        });
+    });
+    crate::widgets::hairline(ui);
+    match (st.dock, d) {
+        (Dock::Alerts, _) => dock_alerts(ui, inp, action),
+        (_, None) => {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Appears once detail arrives.").color(t.muted));
+        }
+        (Dock::Processes, Some(d)) => dock_processes(ui, st, inp, d, action),
+        (Dock::Containers, Some(d)) => dock_containers(ui, d, action),
+    }
+}
+
+/// A row of the dock: one area that senses clicks, with its background.
+fn dock_row(ui: &mut Ui, n: usize, selected: bool) -> (Rect, egui::Response) {
+    let t = tokens();
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCK_ROW), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 0, t.selected);
+        p.vline(
+            rect.left() + 1.0,
+            rect.y_range(),
+            Stroke::new(2.0_f32, t.accent),
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, 0, t.hover);
+    } else if n % 2 == 1 {
+        p.rect_filled(rect, 0, t.stripe);
+    }
+    (rect, resp)
+}
+
+/// Lines that fit under the cursor, at least one.
+fn dock_lines(ui: &Ui) -> usize {
+    ((ui.available_height() / DOCK_ROW).floor() as usize).max(1)
+}
+
+/// Columns of the process list: title, width (none: what is left), right
+/// aligned, and what clicking the title ranks by.
+const PROC_COLS: [(&str, f32, bool, Option<TopMetric>); 8] = [
+    ("PID", 58.0, true, None),
+    ("PROCESS", 0.0, false, None),
+    ("CONTEXT", 132.0, false, None),
+    ("CPU", 62.0, true, Some(TopMetric::Cpu)),
+    ("RAM", 66.0, true, Some(TopMetric::Ram)),
+    ("GPU", 56.0, true, Some(TopMetric::Gpu)),
+    ("VRAM", 66.0, true, Some(TopMetric::GpuMem)),
+    ("DISK I/O", 108.0, true, Some(TopMetric::Io)),
+];
+
+fn dock_processes(
     ui: &mut Ui,
     st: &mut OverviewState,
     inp: &Input<'_>,
+    d: &Arc<HostDetail>,
     action: &mut Option<OverviewAction>,
 ) {
     let t = tokens();
-    let has_gpu = st.traces.as_ref().is_some_and(|s| s.has_gpu)
-        || inp
-            .detail
-            .is_some_and(|d| d.processes.iter().any(|p| p.gpu_pct.is_some()));
-    let options: Vec<(TopMetric, &str)> = [
-        (TopMetric::Cpu, "CPU"),
-        (TopMetric::Ram, "RAM"),
-        (TopMetric::Gpu, "GPU"),
-        (TopMetric::GpuMem, "GPU mem"),
-        (TopMetric::Io, "I/O"),
-    ]
-    .into_iter()
-    .filter(|(m, _)| has_gpu || !matches!(m, TopMetric::Gpu | TopMetric::GpuMem))
-    .collect();
-    if !options.iter().any(|(m, _)| *m == st.top) {
+    let has_gpu = inp.host.has_gpu || st.traces.as_ref().is_some_and(|s| s.has_gpu);
+    if !has_gpu && matches!(st.top, TopMetric::Gpu | TopMetric::GpuMem) {
         st.top = TopMetric::Cpu;
     }
-    let sel = options.iter().position(|(m, _)| *m == st.top).unwrap_or(0);
-    let labels: Vec<&str> = options.iter().map(|o| o.1).collect();
-    let mut pick = None;
-    block_header(ui, "Top processes", |ui| {
-        pick = segmented(ui, &labels, sel);
-    });
-    if let Some(i) = pick {
-        st.top = options[i].0;
-    }
-    let metric = st.top;
     let w = ui.available_width();
-    let name_w = w - 92.0 - 96.0;
-    let (prim, sec) = match metric {
-        TopMetric::Cpu => ("CPU/core", "RAM"),
-        TopMetric::Ram => ("RAM", "CPU/core"),
-        TopMetric::Gpu => ("GPU", "GPU mem"),
-        TopMetric::GpuMem => ("GPU mem", "GPU"),
-        TopMetric::Io => ("Read+write", "R / W"),
+    let left = ui.cursor().left();
+    // Columns that fit, as (index, left edge, right edge).
+    let on = |i: usize| match i {
+        0 => w >= 540.0,
+        2 => w >= 660.0,
+        5 | 6 => has_gpu,
+        _ => true,
     };
-    let (head, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
-    let p = ui.painter();
-    let hy = head.center().y;
-    let hf = prop_font(11.0);
-    p.text(
-        Pos2::new(head.left() + 6.0, hy),
-        Align2::LEFT_CENTER,
-        "Process",
-        hf.clone(),
-        t.muted,
-    );
-    p.text(
-        Pos2::new(head.left() + name_w + 92.0 - 6.0, hy),
-        Align2::RIGHT_CENTER,
-        prim,
-        hf.clone(),
-        t.muted,
-    );
-    p.text(
-        Pos2::new(head.right() - 6.0, hy),
-        Align2::RIGHT_CENTER,
-        sec,
-        hf,
-        t.muted,
-    );
-    p.hline(
+    let fixed: f32 = (0..8).filter(|i| on(*i)).map(|i| PROC_COLS[i].1).sum();
+    let mut x = left;
+    let cols: Vec<(usize, f32, f32)> = (0..8)
+        .filter(|i| on(*i))
+        .map(|i| {
+            let cw = match PROC_COLS[i].1 {
+                0.0 => (w - fixed).max(60.0),
+                cw => cw,
+            };
+            x += cw;
+            (i, x - cw, x)
+        })
+        .collect();
+
+    let (head, _) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::hover());
+    for &(i, l, r) in &cols {
+        let (title, _, right, rank) = PROC_COLS[i];
+        let cell = Rect::from_x_y_ranges(l..=r, head.y_range());
+        let active = rank == Some(st.top);
+        let mut color = if active { t.text } else { t.muted };
+        if let Some(rank) = rank {
+            let resp = ui
+                .interact(cell, ui.id().with(("dock-col", i)), Sense::click())
+                .on_hover_text("Rank by this");
+            if resp.hovered() {
+                color = t.text;
+            }
+            if resp.clicked() {
+                st.top = rank;
+            }
+        }
+        let p = ui.painter();
+        let (pos, align) = if right {
+            (Pos2::new(r - 6.0, cell.center().y), Align2::RIGHT_CENTER)
+        } else {
+            (Pos2::new(l + 6.0, cell.center().y), Align2::LEFT_CENTER)
+        };
+        let tr = paint_text(p, pos, align, title, prop_font(10.5), color, r - l - 8.0);
+        if active {
+            crate::widgets::paint_sort_arrow(
+                p,
+                Pos2::new(tr.left() - 7.0, cell.center().y),
+                true,
+                t.text2,
+            );
+        }
+    }
+    ui.painter().hline(
         head.x_range(),
         head.bottom() - 0.5,
         Stroke::new(1.0_f32, t.separator),
     );
 
-    let Some(d) = inp.detail else {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Process data appears once detail arrives.").color(t.muted));
-        return;
-    };
-    let rows: Vec<usize> = st.top_rows(d).to_vec();
-    let row_h = 26.0;
+    let metric = st.top;
+    let lines = dock_lines(ui);
+    let picked = st.picked;
+    let mut pick = None;
+    let rows = st.top_rows(d);
     if rows.is_empty() {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h * 2.0), Sense::hover());
+        ui.add_space(8.0);
         let msg = match metric {
             TopMetric::Gpu | TopMetric::GpuMem => "No process reports GPU use.",
             TopMetric::Io => "No process reports disk I/O.",
             _ => "No activity.",
         };
-        ui.painter().text(
-            r.left_center() + Vec2::new(6.0, 0.0),
-            Align2::LEFT_CENTER,
-            msg,
-            prop_font(12.5),
-            t.muted,
-        );
+        ui.label(egui::RichText::new(msg).color(t.muted));
     }
-    for i in rows {
-        let pr = &d.processes[i];
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    let mono = mono_font(11.5);
+    for (n, row) in rows.iter().take(lines).enumerate() {
+        let pr = &d.processes[row.idx];
+        let key = (pr.pid, pr.start_time_unix);
+        let (rect, resp) = dock_row(ui, n, picked == Some(key));
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
         let p = ui.painter();
-        if resp.hovered() {
-            p.rect_filled(rect, 2, t.hover);
-        }
         let cy = rect.center().y;
-        let (v1, v2) = top_values(metric, pr);
-        let v1r = Pos2::new(rect.left() + name_w + 92.0 - 6.0, cy);
-        paint_text(
-            p,
-            v1r,
-            Align2::RIGHT_CENTER,
-            &v1,
-            mono_font(12.5),
-            t.text,
-            86.0,
-        );
-        paint_text(
-            p,
-            Pos2::new(rect.right() - 6.0, cy),
-            Align2::RIGHT_CENTER,
-            &v2,
-            mono_font(11.5),
-            t.muted,
-            90.0,
-        );
-        let nr = paint_text(
-            p,
-            Pos2::new(rect.left() + 6.0, cy),
-            Align2::LEFT_CENTER,
-            &pr.name,
-            prop_font(13.0),
-            t.text,
-            name_w - 12.0,
-        );
-        if let Some((text, color)) = context_pill(&pr.context)
-            && nr.right() + 40.0 < rect.left() + name_w
-        {
-            let clip =
-                Rect::from_x_y_ranges(nr.right()..=rect.left() + name_w - 4.0, rect.y_range());
-            paint_pill(
-                &p.with_clip_rect(clip.intersect(p.clip_rect())),
-                Pos2::new(nr.right() + 6.0, cy),
-                &text,
-                color,
-            );
+        for &(i, l, r) in &cols {
+            let number = |k: usize| {
+                let color = if row.zero[k] {
+                    t.faint
+                } else if PROC_COLS[i].3 == Some(metric) {
+                    t.text
+                } else {
+                    t.text2
+                };
+                paint_text(
+                    p,
+                    Pos2::new(r - 6.0, cy),
+                    Align2::RIGHT_CENTER,
+                    &row.text[k],
+                    mono.clone(),
+                    color,
+                    r - l - 8.0,
+                );
+            };
+            match i {
+                0 => {
+                    paint_text(
+                        p,
+                        Pos2::new(r - 6.0, cy),
+                        Align2::RIGHT_CENTER,
+                        &row.pid,
+                        mono.clone(),
+                        t.muted,
+                        r - l - 8.0,
+                    );
+                }
+                1 => {
+                    paint_text(
+                        p,
+                        Pos2::new(l + 6.0, cy),
+                        Align2::LEFT_CENTER,
+                        &pr.name,
+                        prop_font(12.5),
+                        t.text,
+                        r - l - 10.0,
+                    );
+                }
+                2 => match context_pill(&pr.context) {
+                    Some((text, color)) => {
+                        let clip = Rect::from_x_y_ranges(l + 4.0..=r - 4.0, rect.y_range());
+                        paint_pill(
+                            &p.with_clip_rect(clip.intersect(p.clip_rect())),
+                            Pos2::new(l + 6.0, cy),
+                            &text,
+                            color,
+                        );
+                    }
+                    None => {
+                        p.text(
+                            Pos2::new(l + 6.0, cy),
+                            Align2::LEFT_CENTER,
+                            "host",
+                            prop_font(11.5),
+                            t.faint,
+                        );
+                    }
+                },
+                _ => number(i - 3),
+            }
         }
-        let resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text_at_pointer(format!("PID {} · open in Processes", pr.pid));
-        if resp.clicked() {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &pr.name));
+        if resp.double_clicked() {
             *action = Some(OverviewAction::OpenProcess {
                 pid: pr.pid,
                 start_time_unix: pr.start_time_unix,
                 sort: metric.sort_col(),
             });
+        } else if resp.clicked() {
+            pick = Some((picked != Some(key)).then_some(key));
         }
+        resp.on_hover_text_at_pointer(if pr.cmdline.is_empty() {
+            "Double-click to open in Processes"
+        } else {
+            &pr.cmdline
+        });
+    }
+    let shown = rows.len().min(lines);
+    if let Some(pick) = pick {
+        st.picked = pick;
     }
     // Device load no host process owns.
-    if matches!(metric, TopMetric::Gpu | TopMetric::GpuMem) {
+    if matches!(metric, TopMetric::Gpu | TopMetric::GpuMem) && shown < lines {
         let util = d
             .gpus
             .iter()
@@ -1105,72 +1445,198 @@ fn top_processes(
             .filter_map(|g| g.unattributed_vram_bytes)
             .reduce(|a, b| a + b);
         if util.is_some_and(|u| u >= 0.5) || vram.is_some_and(|v| v > 0) {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, DOCK_ROW), Sense::hover());
             let p = ui.painter();
-            p.hline(
-                rect.x_range(),
-                rect.top(),
-                Stroke::new(1.0_f32, t.separator),
-            );
             let cy = rect.center().y;
-            p.text(
-                Pos2::new(rect.left() + 6.0, cy),
-                Align2::LEFT_CENTER,
-                "Unattributed",
-                prop_font(13.0),
-                t.text2,
-            );
-            let (a, b) = match metric {
-                TopMetric::Gpu => (ufmt::opt(util, ufmt::pct), ufmt::opt(vram, ufmt::cap_short)),
-                _ => (ufmt::opt(vram, ufmt::cap), ufmt::opt(util, ufmt::pct)),
-            };
-            paint_text(
-                p,
-                Pos2::new(rect.left() + name_w + 92.0 - 6.0, cy),
-                Align2::RIGHT_CENTER,
-                &a,
-                mono_font(12.5),
-                t.text2,
-                86.0,
-            );
-            paint_text(
-                p,
-                Pos2::new(rect.right() - 6.0, cy),
-                Align2::RIGHT_CENTER,
-                &b,
-                mono_font(11.5),
-                t.muted,
-                90.0,
-            );
+            for &(i, l, r) in &cols {
+                let (text, right) = match i {
+                    1 => ("Unattributed".to_string(), false),
+                    5 => (ufmt::opt(util, ufmt::pct), true),
+                    6 => (ufmt::opt(vram, ufmt::cap_short), true),
+                    _ => continue,
+                };
+                let (pos, align) = if right {
+                    (Pos2::new(r - 6.0, cy), Align2::RIGHT_CENTER)
+                } else {
+                    (Pos2::new(l + 6.0, cy), Align2::LEFT_CENTER)
+                };
+                paint_text(p, pos, align, &text, mono.clone(), t.text2, r - l - 8.0);
+            }
             resp.on_hover_text(
                 "GPU load no verified host process owns, for example a CUDA job inside WSL2 \
                  or a VM. Reported by the driver, not inferred.",
             );
         }
     }
-    ui.add_space(2.0);
-    if link_button(ui, &format!("All {} processes", d.processes.len())).clicked() {
-        *action = Some(OverviewAction::AllProcesses {
-            sort: metric.sort_col(),
-        });
+}
+
+fn dock_containers(ui: &mut Ui, d: &Arc<HostDetail>, action: &mut Option<OverviewAction>) {
+    let t = tokens();
+    if d.containers.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(match d.summary.container_running {
+                Some(_) => "No containers on this host.",
+                None => "Docker was not found on this host, or the agent cannot reach its socket.",
+            })
+            .color(t.muted),
+        );
+        return;
+    }
+    let w = ui.available_width();
+    let image_w = (w * 0.3).round();
+    let x = [
+        ui.cursor().left() + 6.0,
+        ui.cursor().left() + w - image_w - 150.0 - 62.0 - 84.0,
+        ui.cursor().left() + w - image_w - 150.0,
+        ui.cursor().left() + w - image_w - 12.0,
+        ui.cursor().left() + w - image_w,
+    ];
+    let (head, _) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::hover());
+    let p = ui.painter();
+    for (i, (title, right)) in [
+        ("CONTAINER", false),
+        ("STATE", false),
+        ("CPU", true),
+        ("MEMORY", true),
+        ("IMAGE", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let align = if right {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::LEFT_CENTER
+        };
+        p.text(
+            Pos2::new(x[i], head.center().y),
+            align,
+            title,
+            prop_font(10.5),
+            t.muted,
+        );
+    }
+    p.hline(
+        head.x_range(),
+        head.bottom() - 0.5,
+        Stroke::new(1.0_f32, t.separator),
+    );
+    // The busiest first.
+    let mut order: Vec<usize> = (0..d.containers.len()).collect();
+    order.sort_by(|a, b| {
+        d.containers[*b]
+            .cpu_pct
+            .total_cmp(&d.containers[*a].cpu_pct)
+    });
+    let mono = mono_font(11.5);
+    for (n, i) in order.into_iter().take(dock_lines(ui)).enumerate() {
+        let c = &d.containers[i];
+        let (rect, resp) = dock_row(ui, n, false);
+        let p = ui.painter();
+        let cy = rect.center().y;
+        let memory = if c.mem_limit_bytes > 0 {
+            ufmt::cap_pair(c.mem_used_bytes, c.mem_limit_bytes)
+        } else {
+            ufmt::cap(c.mem_used_bytes)
+        };
+        let running = c.state == "running";
+        let cells = [
+            (c.name.as_str(), prop_font(12.5), t.text, x[1] - x[0] - 8.0),
+            (
+                c.state.as_str(),
+                prop_font(11.5),
+                if running { t.ok } else { t.muted },
+                78.0,
+            ),
+            (&ufmt::pct(c.cpu_pct), mono.clone(), t.text2, 56.0),
+            (&memory, mono.clone(), t.text2, 140.0),
+            (c.image.as_str(), prop_font(11.5), t.muted, image_w - 6.0),
+        ];
+        for (k, (text, font, color, width)) in cells.into_iter().enumerate() {
+            let align = if k == 2 || k == 3 {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            };
+            paint_text(p, Pos2::new(x[k], cy), align, text, font, color, width);
+        }
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Show this container's processes")
+            .clicked()
+        {
+            *action = Some(OverviewAction::Proc(ProcAction::FilterContainer {
+                id: c.id_short.clone(),
+                name: c.name.clone(),
+            }));
+        }
     }
 }
 
-fn top_values(m: TopMetric, p: &ProcessRow) -> (String, String) {
-    let gpu = ufmt::opt(p.gpu_pct, ufmt::pct);
-    let gmem = ufmt::opt(p.gpu_vram_bytes, ufmt::cap_short);
-    match m {
-        TopMetric::Cpu => (ufmt::pct(p.cpu_pct), ufmt::cap_short(p.mem_rss_bytes)),
-        TopMetric::Ram => (ufmt::cap(p.mem_rss_bytes), ufmt::pct(p.cpu_pct)),
-        TopMetric::Gpu => (gpu, gmem),
-        TopMetric::GpuMem => (ufmt::opt(p.gpu_vram_bytes, ufmt::cap), gpu),
-        TopMetric::Io => {
-            let r = p.disk_read_bps.unwrap_or(0);
-            let w = p.disk_write_bps.unwrap_or(0);
-            (
-                ufmt::rate(r + w),
-                format!("{} / {}", ufmt::rate_short(r), ufmt::rate_short(w)),
-            )
+fn dock_alerts(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
+    let t = tokens();
+    let lines = dock_lines(ui);
+    if inp.alerts.is_empty() {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCK_ROW), Sense::hover());
+        let text = if inp.paused {
+            "Paused: resume to see what needs attention."
+        } else if inp.live {
+            "Nothing needs attention."
+        } else {
+            "The host's readings are not current."
+        };
+        ui.painter().text(
+            rect.left_center() + Vec2::new(6.0, 0.0),
+            Align2::LEFT_CENTER,
+            text,
+            prop_font(12.5),
+            t.muted,
+        );
+    }
+    for (n, f) in inp.alerts.iter().take(lines).enumerate() {
+        let (rect, resp) = dock_row(ui, n, false);
+        let p = ui.painter();
+        let color = severity_color(f.severity);
+        p.vline(
+            rect.left() + 1.0,
+            rect.y_range().shrink(3.0),
+            Stroke::new(2.0_f32, color),
+        );
+        paint_text(
+            p,
+            Pos2::new(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &f.text,
+            prop_font(12.5),
+            color,
+            rect.width() - 16.0,
+        );
+        if f.target != Target::Connection
+            && resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            *action = Some(OverviewAction::Follow(f.target));
+        }
+    }
+    // What the agent cannot see explains readings that are missing above.
+    let used = inp.alerts.len().max(1);
+    if let Some(d) = inp.detail {
+        for note in d.notes.iter().take(lines.saturating_sub(used)) {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCK_ROW), Sense::hover());
+            paint_text(
+                ui.painter(),
+                Pos2::new(rect.left() + 10.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                note,
+                prop_font(12.0),
+                t.muted,
+                rect.width() - 16.0,
+            );
+            resp.on_hover_text(note);
         }
     }
 }
@@ -1183,51 +1649,6 @@ pub fn context_pill(c: &ProcessContext) -> Option<(String, Color32)> {
         ProcessContext::Wsl { .. } => Some((c.badge(), t.wsl)),
         ProcessContext::Vm { .. } => Some((c.badge(), t.vm)),
     }
-}
-
-fn storage(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
-    let t = tokens();
-    let mut go = false;
-    block_header(ui, "Storage", |ui| {
-        go = link_button(ui, "Show in Hardware").clicked();
-    });
-    if go {
-        *action = Some(OverviewAction::Hardware);
-    }
-    let Some(d) = inp.detail else {
-        ui.label(egui::RichText::new("Appears once detail arrives.").color(t.muted));
-        return;
-    };
-    let mounts = views::mounts_by_fill(d, true);
-    if mounts.is_empty() {
-        ui.label(egui::RichText::new("No mounts reported.").color(t.muted));
-        return;
-    }
-    for (pct, m) in mounts.into_iter().take(3) {
-        views::mount_row(ui, pct, m);
-        ui.add_space(2.0);
-    }
-}
-
-fn cores(ui: &mut Ui, inp: &Input<'_>, max_rows: usize) {
-    let t = tokens();
-    let Some(d) = inp.detail else {
-        return;
-    };
-    let cores = &d.cpu_per_core_pct;
-    if cores.is_empty() {
-        return;
-    }
-    let max = cores.iter().copied().fold(0.0f32, f32::max);
-    let hot = cores.iter().filter(|c| **c >= attention::BUSY).count();
-    let mut note = format!("{} logical · max {}", cores.len(), ufmt::pct(max));
-    if hot > 0 {
-        note.push_str(&format!(" · {hot} ≥90%"));
-    }
-    block_header(ui, "Per-core CPU", |ui| {
-        ui.label(egui::RichText::new(note).size(11.5).color(t.muted));
-    });
-    views::core_strip(ui, cores, max_rows);
 }
 
 #[cfg(test)]

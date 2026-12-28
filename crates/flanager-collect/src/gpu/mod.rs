@@ -24,11 +24,18 @@ pub(crate) fn silent_note(name: &str, since: std::time::Instant) -> String {
     )
 }
 
+const ASLEEP: &str =
+    " is powered down; it is not read until it wakes, so the agent does not keep it awake.";
+
 /// Why a card that is powered down has no temperature and the like.
 pub(crate) fn asleep_note(name: &str) -> String {
-    format!(
-        "{name} is powered down; it is not read until it wakes, so the agent does not keep it awake."
-    )
+    format!("{name}{ASLEEP}")
+}
+
+/// Whether `note` is an agent's [`asleep_note`], so that a viewer can show
+/// such a card as asleep and not as one without readings.
+pub fn is_asleep_note(note: &str) -> bool {
+    note.ends_with(ASLEEP)
 }
 
 /// Device utilization not owned by any verified native host process.

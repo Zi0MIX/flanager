@@ -191,39 +191,48 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     resp
 }
 
-/// Underlined tab strip. `labels` pairs a label with an optional muted
-/// count. Returns the clicked index.
-pub fn tab_strip(ui: &mut Ui, labels: &[(&str, Option<String>)], selected: usize) -> Option<usize> {
+/// Underlined tab strip, `height` tall. `labels` pairs a label with an
+/// optional muted count. Returns the clicked index.
+pub fn tab_strip(
+    ui: &mut Ui,
+    labels: &[(&str, Option<String>)],
+    selected: usize,
+    height: f32,
+) -> Option<usize> {
     let t = tokens();
     let mut clicked = None;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = 0.0;
         for (i, (label, count)) in labels.iter().enumerate() {
-            let font = prop_font(13.5);
             let active = i == selected;
             let color = if active { t.text } else { t.muted };
-            let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
+            let g = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), prop_font(12.5), color);
             let cg = count.as_ref().map(|c| {
                 ui.painter()
-                    .layout_no_wrap(c.clone(), mono_font(11.0), t.faint)
+                    .layout_no_wrap(c.clone(), mono_font(10.5), t.faint)
             });
-            let w = g.size().x + cg.as_ref().map_or(0.0, |c| c.size().x + 5.0) + 20.0;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+            let w = g.size().x + cg.as_ref().map_or(0.0, |c| c.size().x + 4.0) + 18.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, *label)
+            });
             let p = ui.painter();
             if resp.hovered() && !active {
-                p.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), 3, t.hover);
+                p.rect_filled(rect, 0, t.hover);
             }
-            let x = rect.left() + 10.0;
+            let x = rect.left() + 9.0;
             let y = rect.center().y - g.size().y / 2.0;
             let gw = g.size().x;
             p.galley(Pos2::new(x, y), g, color);
             if let Some(cg) = cg {
-                let cy = rect.center().y - cg.size().y / 2.0;
-                p.galley(Pos2::new(x + gw + 5.0, cy), cg, t.faint);
+                let cy = rect.center().y - cg.size().y / 2.0 + 0.5;
+                p.galley(Pos2::new(x + gw + 4.0, cy), cg, t.faint);
             }
             if active {
                 p.hline(
-                    rect.x_range().shrink(6.0),
+                    rect.x_range(),
                     rect.bottom() - 1.0,
                     Stroke::new(2.0_f32, t.accent),
                 );
@@ -239,7 +248,7 @@ pub fn tab_strip(ui: &mut Ui, labels: &[(&str, Option<String>)], selected: usize
 /// Segmented control (mutually exclusive options in one outlined group).
 pub fn segmented(ui: &mut Ui, options: &[&str], selected: usize) -> Option<usize> {
     let t = tokens();
-    let font = prop_font(12.5);
+    let font = prop_font(11.5);
     let gs: Vec<_> = options
         .iter()
         .map(|o| {
@@ -247,13 +256,13 @@ pub fn segmented(ui: &mut Ui, options: &[&str], selected: usize) -> Option<usize
                 .layout_no_wrap(o.to_string(), font.clone(), t.text)
         })
         .collect();
-    let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 18.0).collect();
-    let h = 24.0;
+    let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 14.0).collect();
+    let h = 20.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum(), h), Sense::hover());
     let p = ui.painter();
     p.rect(
         rect,
-        CornerRadius::same(4),
+        CornerRadius::same(2),
         t.inset,
         Stroke::new(1.0_f32, t.separator),
         egui::StrokeKind::Inside,
@@ -267,14 +276,14 @@ pub fn segmented(ui: &mut Ui, options: &[&str], selected: usize) -> Option<usize
         let p = ui.painter();
         if active {
             p.rect(
-                r.shrink(2.0),
-                CornerRadius::same(3),
+                r.shrink(1.0),
+                CornerRadius::same(1),
                 t.selected,
                 Stroke::new(1.0_f32, t.accent.gamma_multiply(0.6)),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
-            p.rect_filled(r.shrink(2.0), CornerRadius::same(3), t.hover);
+            p.rect_filled(r.shrink(1.0), CornerRadius::same(1), t.hover);
         }
         let color = if active { t.text } else { t.muted };
         let pos = r.center() - g.size() / 2.0;
@@ -294,6 +303,33 @@ pub fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
             .frame(false)
             .small(),
     )
+}
+
+/// The button that switches the colour theme: a disc, half of it filled.
+pub fn theme_button(ui: &mut Ui, to_light: bool) -> egui::Response {
+    let t = tokens();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let tip = if to_light {
+        "Switch to the light theme"
+    } else {
+        "Switch to the dark theme"
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    let p = ui.painter();
+    let color = if resp.hovered() {
+        p.rect_filled(rect, 2, t.hover);
+        t.text
+    } else {
+        t.text2
+    };
+    let c = rect.center();
+    p.circle_stroke(c, 5.5, Stroke::new(1.2_f32, color));
+    p.add(egui::Shape::convex_polygon(
+        half_disc(c, 5.5),
+        color,
+        Stroke::NONE,
+    ));
+    resp.on_hover_text(tip)
 }
 
 /// One line of a time series, already in screen space. Gaps are `None`.
@@ -339,25 +375,363 @@ pub fn paint_sort_arrow(p: &egui::Painter, c: Pos2, desc: bool, color: Color32) 
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// A titled section card used by Hardware and the offline view.
-pub fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    let t = tokens();
-    egui::Frame::new()
-        .fill(t.panel)
-        .stroke(Stroke::new(1.0_f32, t.separator))
-        .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(14.0).color(t.text));
-            ui.add_space(6.0);
-            add(ui);
-        });
-}
-
-/// Key/value row inside a [`section`] grid.
+/// Key/value row of a two-column grid in a dialog.
 pub fn kv(ui: &mut Ui, k: &str, v: impl Into<egui::WidgetText>) {
     ui.label(dim(k));
     ui.label(v);
     ui.end_row();
+}
+
+/// Height of one line in the dense blocks of Overview and Hardware.
+pub const LINE: f32 = 18.0;
+
+/// A one-pixel line across the available width.
+pub fn hairline(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        r.x_range(),
+        r.top() + 0.5,
+        Stroke::new(1.0_f32, tokens().separator),
+    );
+}
+
+/// Heading of a block: a small title over a hairline, with a note at the
+/// right. Painted in one area, which senses clicks when `link` is set.
+pub fn block_title(ui: &mut Ui, title: &str, note: &str, link: bool) -> egui::Response {
+    let t = tokens();
+    let w = ui.available_width();
+    let sense = if link { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), sense);
+    let p = ui.painter();
+    let y = rect.center().y - 0.5;
+    let tr = paint_text(
+        p,
+        Pos2::new(rect.left(), y),
+        Align2::LEFT_CENTER,
+        title,
+        prop_font(11.0),
+        t.text,
+        w,
+    );
+    let color = if link && resp.hovered() {
+        t.accent
+    } else {
+        t.muted
+    };
+    paint_text(
+        p,
+        Pos2::new(rect.right(), y),
+        Align2::RIGHT_CENTER,
+        note,
+        mono_font(10.5),
+        color,
+        (w - tr.width() - 10.0).max(1.0),
+    );
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, t.separator),
+    );
+    if link {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// One line of a block: a muted key in a column `key_w` wide, then the
+/// value. A missing value is drawn dim, so the line keeps its place.
+pub fn kv_line(ui: &mut Ui, key_w: f32, key: &str, value: &str) -> egui::Response {
+    let t = tokens();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, LINE), Sense::hover());
+    let p = ui.painter();
+    let y = rect.center().y;
+    paint_text(
+        p,
+        Pos2::new(rect.left(), y),
+        Align2::LEFT_CENTER,
+        key,
+        prop_font(11.5),
+        t.muted,
+        key_w - 6.0,
+    );
+    let color = if value == crate::ufmt::MISSING {
+        t.faint
+    } else {
+        t.text2
+    };
+    paint_text(
+        p,
+        Pos2::new(rect.left() + key_w, y),
+        Align2::LEFT_CENTER,
+        value,
+        mono_font(12.0),
+        color,
+        w - key_w,
+    );
+    resp
+}
+
+/// A reading with the share of its limit it has reached.
+pub struct Gauge<'a> {
+    pub label: &'a str,
+    pub value: String,
+    /// Filled share of the bar, or `None` for a reading without a limit.
+    pub frac: Option<f32>,
+    pub color: Color32,
+}
+
+/// Gauges in `cols` columns: label and value on one line, a thin bar under
+/// them. Every gauge keeps its slot whether or not it has a value.
+pub fn gauges(ui: &mut Ui, cols: usize, items: &[Gauge<'_>]) {
+    let t = tokens();
+    let cols = cols.max(1);
+    let rows = items.len().div_ceil(cols);
+    let (cell_h, gap) = (28.0, 12.0);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, rows as f32 * cell_h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+    for (i, g) in items.iter().enumerate() {
+        let min = rect.min + Vec2::new((i % cols) as f32 * (cw + gap), (i / cols) as f32 * cell_h);
+        let cell = Rect::from_min_size(min, Vec2::new(cw, cell_h));
+        let y = cell.top() + 10.0;
+        let lr = paint_text(
+            p,
+            Pos2::new(cell.left(), y),
+            Align2::LEFT_CENTER,
+            g.label,
+            prop_font(11.0),
+            t.muted,
+            cw * 0.6,
+        );
+        let color = if g.value == crate::ufmt::MISSING {
+            t.faint
+        } else {
+            t.text
+        };
+        paint_text(
+            p,
+            Pos2::new(cell.right(), y),
+            Align2::RIGHT_CENTER,
+            &g.value,
+            mono_font(12.0),
+            color,
+            (cw - lr.width() - 6.0).max(1.0),
+        );
+        let bar = Rect::from_min_size(
+            Pos2::new(cell.left(), cell.top() + 20.0),
+            Vec2::new(cw, 3.0),
+        );
+        paint_meter(p, bar, g.frac.unwrap_or(0.0), g.color);
+    }
+}
+
+/// Readings side by side in equal cells: a small label over each value.
+/// A missing value is drawn dim and keeps its cell.
+pub fn stats(ui: &mut Ui, cells: &[(&str, String, Color32)]) {
+    let t = tokens();
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cw = w / cells.len().max(1) as f32;
+    for (i, (label, value, color)) in cells.iter().enumerate() {
+        let x = rect.left() + i as f32 * cw;
+        paint_text(
+            p,
+            Pos2::new(x, rect.top() + 9.0),
+            Align2::LEFT_CENTER,
+            label,
+            prop_font(10.0),
+            t.muted,
+            cw - 6.0,
+        );
+        let color = if value == crate::ufmt::MISSING {
+            t.faint
+        } else {
+            *color
+        };
+        paint_text(
+            p,
+            Pos2::new(x, rect.top() + 23.0),
+            Align2::LEFT_CENTER,
+            value,
+            mono_font(12.5),
+            color,
+            cw - 6.0,
+        );
+    }
+}
+
+/// A column of a [`matrix`]. One column may have no width: it takes what
+/// the others leave.
+pub struct MatrixCol {
+    pub title: &'static str,
+    pub width: f32,
+    pub right: bool,
+}
+
+pub const fn mcol(title: &'static str, width: f32, right: bool) -> MatrixCol {
+    MatrixCol {
+        title,
+        width,
+        right,
+    }
+}
+
+/// Where [`matrix`] put its rows.
+pub struct MatrixOut {
+    pub response: egui::Response,
+    row_h: f32,
+    top: f32,
+    per_side: usize,
+    side_w: f32,
+    rows: usize,
+}
+
+impl MatrixOut {
+    /// The row under the pointer.
+    pub fn hovered_row(&self) -> Option<usize> {
+        let pos = self.response.hover_pos()?;
+        let rect = self.response.rect;
+        if pos.y < self.top {
+            return None;
+        }
+        let side = ((pos.x - rect.left()) / (self.side_w + MATRIX_GAP)) as usize;
+        let row = ((pos.y - self.top) / self.row_h) as usize;
+        let i = side * self.per_side + row;
+        (row < self.per_side && i < self.rows).then_some(i)
+    }
+}
+
+const MATRIX_GAP: f32 = 16.0;
+const MATRIX_HEAD: f32 = 18.0;
+
+/// A painted table of `rows` rows in one area, set side by side `sides`
+/// times with the rows running down each side. `cell` paints one cell and
+/// gets its rect; a cell without a reading paints `—` and keeps its place.
+pub fn matrix(
+    ui: &mut Ui,
+    cols: &[MatrixCol],
+    rows: usize,
+    sides: usize,
+    row_h: f32,
+    mut cell: impl FnMut(&egui::Painter, usize, usize, Rect),
+) -> MatrixOut {
+    let t = tokens();
+    let sides = sides.clamp(1, rows.max(1));
+    let per_side = rows.div_ceil(sides).max(1);
+    let w = ui.available_width();
+    let side_w = (w - MATRIX_GAP * (sides as f32 - 1.0)) / sides as f32;
+    let fixed: f32 = cols.iter().map(|c| c.width).sum();
+    let flex = (side_w - fixed).max(0.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(w, MATRIX_HEAD + per_side as f32 * row_h),
+        Sense::hover(),
+    );
+    let out = MatrixOut {
+        response,
+        row_h,
+        top: rect.top() + MATRIX_HEAD,
+        per_side,
+        side_w,
+        rows,
+    };
+    if !ui.is_rect_visible(rect) {
+        return out;
+    }
+    let p = ui.painter();
+    for side in 0..sides {
+        let left = rect.left() + side as f32 * (side_w + MATRIX_GAP);
+        if side > 0 {
+            p.vline(
+                left - MATRIX_GAP / 2.0,
+                rect.y_range(),
+                Stroke::new(1.0_f32, t.separator),
+            );
+        }
+        p.hline(
+            left..=left + side_w,
+            rect.top() + MATRIX_HEAD - 0.5,
+            Stroke::new(1.0_f32, t.separator),
+        );
+        let mut x = left;
+        let mut edges = Vec::with_capacity(cols.len());
+        for c in cols {
+            let cw = if c.width > 0.0 { c.width } else { flex };
+            edges.push((x, x + cw));
+            x += cw;
+        }
+        for (c, &(l, r)) in cols.iter().zip(&edges) {
+            let y = rect.top() + MATRIX_HEAD / 2.0 - 0.5;
+            let (pos, align) = if c.right {
+                (Pos2::new(r - 4.0, y), Align2::RIGHT_CENTER)
+            } else {
+                (Pos2::new(l + 2.0, y), Align2::LEFT_CENTER)
+            };
+            paint_text(
+                p,
+                pos,
+                align,
+                c.title,
+                prop_font(10.5),
+                t.muted,
+                r - l - 4.0,
+            );
+        }
+        for n in 0..per_side {
+            let i = side * per_side + n;
+            if i >= rows {
+                break;
+            }
+            let top = out.top + n as f32 * row_h;
+            if n % 2 == 1 {
+                p.rect_filled(
+                    Rect::from_x_y_ranges(left..=left + side_w, top..=top + row_h),
+                    0,
+                    t.stripe,
+                );
+            }
+            for (k, &(l, r)) in edges.iter().enumerate() {
+                cell(p, i, k, Rect::from_x_y_ranges(l..=r, top..=top + row_h));
+            }
+        }
+    }
+    out
+}
+
+/// Text in a [`matrix`] cell, at the side its column is aligned to.
+pub fn cell_text(p: &egui::Painter, cell: Rect, right: bool, text: &str, color: Color32) {
+    let (pos, align) = if right {
+        (
+            Pos2::new(cell.right() - 4.0, cell.center().y),
+            Align2::RIGHT_CENTER,
+        )
+    } else {
+        (
+            Pos2::new(cell.left() + 2.0, cell.center().y),
+            Align2::LEFT_CENTER,
+        )
+    };
+    let color = if text == crate::ufmt::MISSING {
+        tokens().faint
+    } else {
+        color
+    };
+    paint_text(
+        p,
+        pos,
+        align,
+        text,
+        mono_font(11.5),
+        color,
+        cell.width() - 4.0,
+    );
 }

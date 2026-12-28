@@ -1,11 +1,12 @@
-//! The eframe application: the shell (top bar, host list, host header and
-//! tabs), keyboard handling, subscriptions and repaint scheduling.
+//! The eframe application: the shell (the docked fleet matrix and the bar
+//! with the selected host and its tabs), keyboard handling, subscriptions and
+//! repaint scheduling.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, Key, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use flanager_proto::config::Theme;
 use flanager_proto::{HostDetail, HostSummary, OsKind};
@@ -23,7 +24,9 @@ use crate::theme::{self, tokens};
 use crate::ufmt;
 use crate::updates::{Next, Updates};
 use crate::views::{self, ContainerCounts, HostRow};
-use crate::widgets::{Status, dim, mono_font, paint_status, segmented, severity_color, tab_strip};
+use crate::widgets::{
+    Status, dim, mono_font, paint_status, pill, segmented, severity_color, tab_strip,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -42,6 +45,8 @@ const TABS: [Tab; 4] = [
 
 /// Below this window width the host list moves into a popup.
 const NARROW: f32 = 1120.0;
+/// Height of the bars that head the fleet matrix and the workspace.
+const BAR_H: f32 = 30.0;
 
 struct KillRequest {
     host_id: String,
@@ -293,15 +298,7 @@ impl FlanagerApp {
     }
 
     fn matches_filter(&self, r: &HostRow) -> bool {
-        let needle = self.host_filter.trim().to_lowercase();
-        let tag_ok = match &self.tag {
-            Some(t) => r.tags.iter().any(|x| x == t),
-            None => true,
-        };
-        tag_ok
-            && (needle.is_empty()
-                || r.name.to_lowercase().contains(&needle)
-                || r.id.contains(&needle))
+        sidebar::matches(r, &self.host_filter, self.tag.as_deref())
     }
 
     fn select(&mut self, id: &str) {
@@ -309,6 +306,7 @@ impl FlanagerApp {
             self.selected = Some(id.to_string());
             self.paused = None;
             self.procs.reset_for_host();
+            self.overview.picked = None;
             self.hardware.clear();
         }
     }
@@ -429,144 +427,291 @@ impl FlanagerApp {
         (rows, next)
     }
 
-    fn top_bar(
+    /// The fleet's name plate: brand, how many hosts are live, what needs
+    /// attention, and the switch to the fleet table. It heads the docked
+    /// matrix; without the dock it runs across the window and also holds the
+    /// host list as a popup.
+    fn fleet_bar(
         &mut self,
         ui: &mut Ui,
         all: &[HostRow],
         shown: &[HostRow],
         issues: &[(usize, String, Finding)],
-        narrow: bool,
+        docked: bool,
     ) {
         let t = tokens();
+        let rect = bar_rect(ui);
         let mut select: Option<String> = None;
-        ui.horizontal(|ui| {
-            ui.set_height(34.0);
-            ui.label(RichText::new("flanager").size(14.0).color(t.text2));
-            ui.add_space(6.0);
-            if let Some(i) = segmented(ui, &["Hosts", "Fleet"], usize::from(self.fleet_mode)) {
-                self.fleet_mode = i == 1;
-            }
-            if narrow && !self.fleet_mode {
-                let name = self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| all.iter().find(|r| &r.id == id))
-                    .map_or("Hosts".to_string(), |r| r.name.clone());
-                let resp = ui.button(format!("Host: {name}"));
-                egui::Popup::menu(&resp)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .width(320.0)
-                    .show(|ui| {
-                        sidebar::filter_bar(
-                            ui,
-                            "host-filter-popup",
-                            &mut self.host_filter,
-                            &mut self.tag,
-                            &self.tags,
-                            false,
-                            300.0,
-                        );
-                        ui.add_space(4.0);
-                        let h = (shown.len() as f32 * 60.0 + 24.0).min(460.0);
-                        ui.allocate_ui(Vec2::new(320.0, h), |ui| {
-                            if let Some(id) =
-                                sidebar::host_list(ui, shown, self.selected.as_deref(), false)
-                            {
-                                select = Some(id);
-                                ui.close();
-                            }
-                        });
-                    });
-            }
-            ui.add_space(10.0);
-            // Fleet-wide counts.
-            let live = all.iter().filter(|r| r.status == Status::Live).count();
-            let stale = all.iter().filter(|r| r.status == Status::Stale).count();
-            let down = all
+        let mut right = bar_side(ui, "fleet-right", rect, true);
+        if self.fleet_mode {
+            self.global_controls(&mut right);
+        }
+        let label = if self.fleet_mode { "Hosts" } else { "Fleet" };
+        if right
+            .add(egui::Button::new(label).selected(self.fleet_mode))
+            .on_hover_text("Switch between one host and the whole fleet (F1)")
+            .clicked()
+        {
+            self.fleet_mode = !self.fleet_mode;
+        }
+        let room = Rect::from_min_max(
+            rect.min,
+            Pos2::new(right.min_rect().left() - 4.0, rect.bottom()),
+        );
+        let mut left = bar_side(ui, "fleet-left", room, false);
+        let ui = &mut left;
+        ui.label(RichText::new("flanager").size(13.5).color(t.text));
+        let count = |status: &[Status]| all.iter().filter(|r| status.contains(&r.status)).count();
+        let live = count(&[Status::Live]);
+        let stale = count(&[Status::Stale]);
+        let down = count(&[Status::Offline, Status::Failed]);
+        let color = if live == all.len() { t.ok } else { t.text2 };
+        pill(ui, &format!("{live}/{}", all.len()), color).on_hover_text(format!(
+            "{} hosts: {live} live, {stale} stale, {down} offline",
+            all.len()
+        ));
+        if !issues.is_empty() {
+            let worst = issues
                 .iter()
-                .filter(|r| matches!(r.status, Status::Offline | Status::Failed))
-                .count();
-            let mut job = egui::text::LayoutJob::default();
-            let font = egui::FontId::proportional(12.5);
-            let push = |job: &mut egui::text::LayoutJob, s: &str, c| {
-                job.append(s, 0.0, egui::TextFormat::simple(font.clone(), c));
-            };
-            push(&mut job, &format!("{} hosts", all.len()), t.text2);
-            push(&mut job, &format!("  ·  {live} live"), t.muted);
-            if stale > 0 {
-                push(&mut job, &format!("  ·  {stale} stale"), t.warn);
-            }
-            if down > 0 {
-                push(&mut job, &format!("  ·  {down} offline"), t.muted);
-            }
-            ui.label(job);
-            if !issues.is_empty() {
-                let worst = issues
-                    .iter()
-                    .map(|i| i.2.severity)
-                    .max()
-                    .unwrap_or(Severity::Warn);
-                let n = issues.len();
-                let resp = crate::widgets::pill(
-                    ui,
-                    &format!("{n} {}", if n == 1 { "issue" } else { "issues" }),
-                    severity_color(worst),
-                );
-                egui::Popup::menu(&resp).width(380.0).show(|ui| {
-                    if let Some(i) = fleet_table::issues_list(ui, issues) {
-                        select = Some(self.fleet.hosts[i].id.clone());
-                        ui.close();
-                    }
-                });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = match self.theme {
-                    Theme::Dark => "Light",
-                    Theme::Light => "Dark",
-                };
-                if ui
-                    .button(label)
-                    .on_hover_text("Switch colour theme")
-                    .clicked()
-                {
-                    self.theme = match self.theme {
-                        Theme::Dark => Theme::Light,
-                        Theme::Light => Theme::Dark,
-                    };
-                    theme::apply(ui.ctx(), self.theme);
+                .map(|i| i.2.severity)
+                .max()
+                .unwrap_or(Severity::Warn);
+            let n = issues.len();
+            let resp = pill(ui, &format!("! {n}"), severity_color(worst)).on_hover_text(format!(
+                "{n} {} attention",
+                if n == 1 { "host needs" } else { "hosts need" }
+            ));
+            egui::Popup::menu(&resp).width(380.0).show(|ui| {
+                if let Some(i) = fleet_table::issues_list(ui, issues) {
+                    select = Some(self.fleet.hosts[i].id.clone());
+                    ui.close();
                 }
-                let update = match self.updates.available(&self.fleet) {
-                    Some(v) => RichText::new(format!("Update to {v}")).color(t.accent),
-                    None => RichText::new("Updates"),
-                };
-                if ui.button(update).clicked() {
-                    self.updates.open = true;
-                }
-                let resp = ui.button("?").on_hover_text("Keyboard shortcuts");
-                egui::Popup::menu(&resp).show(|ui| {
-                    egui::Grid::new("shortcuts")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            for (k, v) in [
-                                ("F1", "Hosts / Fleet"),
-                                ("/", "Search processes (filter hosts in Fleet)"),
-                                ("Ctrl", "Hold to freeze processes, release to unfreeze"),
-                                ("Space", "Pause or resume the selected host"),
-                                ("Up / Down", "Next host, after clicking the list"),
-                                ("Esc", "Close the process inspector"),
-                            ] {
-                                ui.label(RichText::new(k).font(mono_font(12.0)).color(t.text));
-                                ui.label(dim(v));
-                                ui.end_row();
-                            }
-                        });
-                });
             });
-        });
+        }
+        if !docked && !self.fleet_mode {
+            let name = self
+                .selected
+                .as_ref()
+                .and_then(|id| all.iter().find(|r| &r.id == id))
+                .map_or("Hosts".to_string(), |r| r.name.clone());
+            let resp = ui.add(egui::Button::new(format!("Host: {name}")).truncate());
+            egui::Popup::menu(&resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(320.0)
+                .show(|ui| {
+                    sidebar::filter_bar(
+                        ui,
+                        "host-filter-popup",
+                        &mut self.host_filter,
+                        &mut self.tag,
+                        &self.tags,
+                        false,
+                        300.0,
+                    );
+                    ui.add_space(4.0);
+                    let h =
+                        (shown.len() as f32 * sidebar::ROW_H + sidebar::HEAD_H + 26.0).min(460.0);
+                    ui.allocate_ui(Vec2::new(320.0, h), |ui| {
+                        if let Some(id) =
+                            sidebar::host_list(ui, shown, self.selected.as_deref(), false)
+                        {
+                            select = Some(id);
+                            ui.close();
+                        }
+                    });
+                });
+        }
         if let Some(id) = select {
             self.select(&id);
             self.fleet_mode = false;
+        }
+    }
+
+    /// Updates, the colour theme and the shortcuts, laid out from the right.
+    fn global_controls(&mut self, ui: &mut Ui) {
+        let t = tokens();
+        let resp = ui.button("?").on_hover_text("Keyboard shortcuts");
+        egui::Popup::menu(&resp).show(|ui| {
+            egui::Grid::new("shortcuts")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for (k, v) in [
+                        ("F1", "One host / the whole fleet"),
+                        ("/", "Search processes (filter hosts in Fleet)"),
+                        ("Ctrl", "Hold to freeze processes, release to unfreeze"),
+                        ("Space", "Pause or resume the selected host"),
+                        ("Up / Down", "Next host, after clicking the list"),
+                        ("Esc", "Close the process inspector"),
+                    ] {
+                        ui.label(RichText::new(k).font(mono_font(12.0)).color(t.text));
+                        ui.label(dim(v));
+                        ui.end_row();
+                    }
+                });
+        });
+        let other = match self.theme {
+            Theme::Dark => Theme::Light,
+            Theme::Light => Theme::Dark,
+        };
+        if crate::widgets::theme_button(ui, other == Theme::Light).clicked() {
+            self.theme = other;
+            theme::apply(ui.ctx(), other);
+        }
+        let update = match self.updates.available(&self.fleet) {
+            Some(v) => RichText::new(format!("Update to {v}")).color(t.accent),
+            None => RichText::new("Updates"),
+        };
+        if ui.button(update).clicked() {
+            self.updates.open = true;
+        }
+    }
+
+    /// The workspace's one bar: the selected host and its tabs at the left;
+    /// the span of the traces, Pause, the agent and the global controls at
+    /// the right. What does not fit is left out, the tabs last.
+    fn host_bar(&mut self, ui: &mut Ui, row: Option<&HostRow>) {
+        let t = tokens();
+        let rect = bar_rect(ui);
+        let mut right = bar_side(ui, "host-right", rect, true);
+        self.global_controls(&mut right);
+        let room = |right: &Ui| {
+            Rect::from_min_max(
+                rect.min,
+                Pos2::new(right.min_rect().left() - 6.0, rect.bottom()),
+            )
+        };
+        let (Some(id), Some(row)) = (self.selected.clone(), row) else {
+            bar_side(ui, "host-left", room(&right), false).label(dim("No hosts configured"));
+            return;
+        };
+        let Some(idx) = self.fleet.find(&id) else {
+            return;
+        };
+        let handle = self.fleet.hosts[idx].state.clone();
+        let mut nav: Vec<Nav> = Vec::new();
+        {
+            let s = handle.read();
+            let paused = self.paused.as_ref().filter(|p| p.host_id == id);
+            let paused_at = paused.map(|p| p.at);
+            let detail = match paused {
+                Some(p) => p.detail.as_deref(),
+                None => s.detail.as_deref(),
+            };
+            let latest = paused.map(|p| &p.latest).or(s.latest.as_ref());
+
+            if s.info.is_some() || s.is_local {
+                agent_menu(&mut right, &s, &mut nav);
+            }
+            let (label, tip) = match paused_at {
+                Some(at) => (
+                    format!("Resume · {}", ufmt::duration(at.elapsed().as_secs())),
+                    "Paused: show live data again (Space)",
+                ),
+                None => ("Pause".into(), "Freeze this host's readings (Space)"),
+            };
+            let button = if paused_at.is_some() {
+                egui::Button::new(RichText::new(label).color(t.warn))
+                    .stroke(Stroke::new(1.0_f32, t.warn.gamma_multiply(0.6)))
+            } else {
+                egui::Button::new(label)
+            };
+            if right
+                .add_enabled(s.latest.is_some() || paused_at.is_some(), button)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                nav.push(Nav::TogglePause);
+            }
+            if self.tab == Tab::Overview && latest.is_some() {
+                const SPANS: [overview::Span; 3] = [
+                    overview::Span::Min1,
+                    overview::Span::Min5,
+                    overview::Span::All,
+                ];
+                let at = SPANS.iter().position(|x| *x == self.overview.span);
+                if let Some(i) = segmented(&mut right, &["1m", "5m", "All"], at.unwrap_or(1)) {
+                    self.overview.span = SPANS[i];
+                }
+            }
+
+            let room = room(&right);
+            let mut left = bar_side(ui, "host-left", room, false);
+            let ui = &mut left;
+            let width = room.width() - 16.0;
+            let (g, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            paint_status(ui.painter(), g.center(), row.status);
+            // Tabs come first: counts, the uptime and then the end of the
+            // name make way for them.
+            let counts = width >= 640.0;
+            let tabs = if counts { 400.0 } else { 330.0 };
+            let live = row.fresh == Freshness::Live;
+            host_name(
+                ui,
+                &s,
+                row,
+                latest.filter(|_| live),
+                (width - tabs - 40.0).clamp(48.0, 240.0),
+                self.tab == Tab::Hardware,
+                &mut nav,
+            );
+            let (state, color) = match latest {
+                Some(l) if live => (
+                    format!("up {}", ufmt::duration_short(l.uptime_secs)),
+                    t.muted,
+                ),
+                _ => row.state_text(),
+            };
+            if ui.available_width() >= tabs + 90.0 {
+                ui.label(RichText::new(state).size(11.5).color(color));
+            }
+            let (line, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+            ui.painter().vline(
+                line.center().x,
+                line.y_range(),
+                Stroke::new(1.0_f32, t.separator),
+            );
+            let count = |n: Option<usize>| n.filter(|_| counts).map(|n| n.to_string());
+            let labels = [
+                ("Overview", None),
+                ("Processes", count(detail.map(|d| d.processes.len()))),
+                ("Hardware", None),
+                (
+                    "Containers",
+                    count(detail.map(|d| d.containers.len()).filter(|n| *n > 0)),
+                ),
+            ];
+            let sel = TABS.iter().position(|x| *x == self.tab).unwrap_or(0);
+            if let Some(i) = tab_strip(ui, &labels, sel, BAR_H) {
+                nav.push(Nav::Tab(TABS[i]));
+            }
+            if let Some(a) = &s.action
+                && a.at.elapsed() < Duration::from_secs(8)
+                && ui.available_width() > 60.0
+            {
+                let color = if a.ok { t.ok } else { t.bad };
+                ui.add(
+                    egui::Label::new(RichText::new(&a.message).size(12.0).color(color)).truncate(),
+                )
+                .on_hover_text(&a.message);
+            }
+        }
+        self.apply_nav(idx, &id, nav);
+    }
+
+    fn apply_nav(&mut self, idx: usize, id: &str, nav: Vec<Nav>) {
+        for n in nav {
+            match n {
+                Nav::Select(g) => self.select(&g),
+                Nav::Tab(tab) => self.tab = tab,
+                Nav::TogglePause => self.toggle_pause(),
+                Nav::Reconnect => self.fleet.hosts[idx].send(HostCommand::Reconnect),
+                Nav::Kill(k) => self.pending_kill = Some(k),
+                Nav::RestartAgent(name) => {
+                    self.restart_agent = Some(RestartDialog::new(id.to_owned(), name));
+                }
+                Nav::Banner(b) => self.banner = Some(b),
+            }
         }
     }
 
@@ -584,15 +729,16 @@ impl FlanagerApp {
             msgs.push((None, b.clone()));
         }
         let mut dismiss: Option<Option<usize>> = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
         for (key, m) in msgs {
+            crate::widgets::hairline(ui);
             let frame = egui::Frame::new()
                 .fill(t.warn.gamma_multiply(0.08))
-                .corner_radius(3)
                 .inner_margin(egui::Margin {
                     left: 12,
                     right: 6,
-                    top: 4,
-                    bottom: 4,
+                    top: 3,
+                    bottom: 3,
                 });
             let r = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -612,11 +758,10 @@ impl FlanagerApp {
                 });
             });
             ui.painter().vline(
-                r.response.rect.left() + 1.5,
+                r.response.rect.left() + 1.0,
                 r.response.rect.y_range(),
-                egui::Stroke::new(3.0_f32, t.warn),
+                Stroke::new(2.0_f32, t.warn),
             );
-            ui.add_space(4.0);
         }
         match dismiss {
             Some(Some(i)) if i < self.fleet.config_messages.len() => {
@@ -627,24 +772,46 @@ impl FlanagerApp {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, shown: &[HostRow], selected_hidden: bool) {
+    /// The docked fleet matrix: name plate, filter, one line per host, and
+    /// the fleet's totals pinned at the bottom.
+    fn sidebar(
+        &mut self,
+        ui: &mut Ui,
+        all: &[HostRow],
+        shown: &[HostRow],
+        issues: &[(usize, String, Finding)],
+        selected_hidden: bool,
+    ) {
         let t = tokens();
-        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.fleet_bar(ui, all, shown, issues, true);
+        crate::widgets::hairline(ui);
+        egui::TopBottomPanel::bottom("fleet-totals")
+            .frame(egui::Frame::new())
+            .exact_height(sidebar::FOOTER_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .show_inside(ui, |ui| sidebar::fleet_footer(ui, all));
+        ui.add_space(5.0);
         let focus = std::mem::take(&mut self.focus_host_filter);
-        let w = ui.available_width();
-        sidebar::filter_bar(
-            ui,
-            "host-filter",
-            &mut self.host_filter,
-            &mut self.tag,
-            &self.tags,
-            focus,
-            w,
-        );
+        let w = ui.available_width() - 12.0;
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            sidebar::filter_bar(
+                ui,
+                "host-filter",
+                &mut self.host_filter,
+                &mut self.tag,
+                &self.tags,
+                focus,
+                w,
+            );
+        });
         if selected_hidden {
             ui.horizontal(|ui| {
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Selected host is outside the filter")
+                    RichText::new("Selected host is filtered out")
                         .size(11.5)
                         .color(t.muted),
                 );
@@ -654,7 +821,7 @@ impl FlanagerApp {
                 }
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(3.0);
         let scroll = self.host_list_focus;
         if let Some(id) = sidebar::host_list(ui, shown, self.selected.as_deref(), scroll) {
             self.select(&id);
@@ -687,36 +854,20 @@ impl FlanagerApp {
             let revision = paused.map_or(s.revision, |p| p.revision);
             let live = row.fresh == Freshness::Live;
 
-            host_header(ui, &s, row, latest, &mut nav, self.tab == Tab::Hardware);
-            ui.add_space(2.0);
-            tab_row(
-                ui,
-                &s,
-                self.tab,
-                detail.as_deref(),
-                paused.map(|p| p.at),
-                &mut nav,
-            );
-            ui.add_space(8.0);
-
+            // What is wrong with the host now; a paused view is not now.
+            let found = if s.conn.is_live() && paused.is_none() {
+                let watch = self.watches.get(&id);
+                attention::findings(&s.conn, row.fresh, watch, detail.as_deref())
+            } else {
+                Vec::new()
+            };
             if !s.conn.is_live() {
                 if views::connection_block(ui, &s, self.tab == Tab::Hardware) {
                     nav.push(Nav::Reconnect);
                 }
-                ui.add_space(8.0);
-            } else if paused.is_none() {
-                let watch = self.watches.get(&id);
-                let found = attention::findings(&s.conn, row.fresh, watch, detail.as_deref());
-                if let Some(target) = attention_strip(ui, &found) {
-                    match target {
-                        Target::Cpu => procs_sorted(&mut self.procs, ProcCol::Cpu, &mut nav),
-                        Target::Ram => procs_sorted(&mut self.procs, ProcCol::Ram, &mut nav),
-                        Target::Gpu => procs_sorted(&mut self.procs, ProcCol::Gpu, &mut nav),
-                        Target::GpuMem => procs_sorted(&mut self.procs, ProcCol::Vram, &mut nav),
-                        Target::Storage => nav.push(Nav::Tab(Tab::Hardware)),
-                        Target::Connection => {}
-                    }
-                }
+                ui.add_space(6.0);
+            } else if let Some(target) = attention_strip(ui, &found) {
+                follow(target, &mut self.procs, &mut nav);
             }
 
             let os = s.info.as_ref().map(|i| i.os_kind);
@@ -759,6 +910,10 @@ impl FlanagerApp {
                         live,
                         ram_level: row.ram_level,
                         gpu_mem_level: row.gpu_mem_level,
+                        alerts: &found,
+                        host: &host_ctx,
+                        is_local: s.is_local,
+                        allow_actions: s.allow_actions,
                     };
                     match overview::show(ui, &mut self.overview, &inp) {
                         Some(OverviewAction::OpenProcess {
@@ -775,6 +930,18 @@ impl FlanagerApp {
                             procs_sorted(&mut self.procs, sort, &mut nav);
                         }
                         Some(OverviewAction::Hardware) => nav.push(Nav::Tab(Tab::Hardware)),
+                        Some(OverviewAction::Follow(target)) => {
+                            follow(target, &mut self.procs, &mut nav);
+                        }
+                        Some(OverviewAction::Proc(a)) => {
+                            // The report of an inspection is shown with the
+                            // process, in Processes.
+                            if let (ProcAction::Inspect(key), Some(d)) = (&a, &detail) {
+                                self.procs.reveal(*key, self.overview.top.sort_col(), d);
+                                nav.push(Nav::Tab(Tab::Processes));
+                            }
+                            action = Some(a);
+                        }
                         None => {}
                     }
                 }
@@ -890,19 +1057,7 @@ impl FlanagerApp {
                 None => {}
             }
         }
-        for n in nav {
-            match n {
-                Nav::Select(g) => self.select(&g),
-                Nav::Tab(tab) => self.tab = tab,
-                Nav::TogglePause => self.toggle_pause(),
-                Nav::Reconnect => self.fleet.hosts[idx].send(HostCommand::Reconnect),
-                Nav::Kill(k) => self.pending_kill = Some(k),
-                Nav::RestartAgent(name) => {
-                    self.restart_agent = Some(RestartDialog::new(id.clone(), name));
-                }
-                Nav::Banner(b) => self.banner = Some(b),
-            }
-        }
+        self.apply_nav(idx, &id, nav);
     }
 
     fn kill_dialog(&mut self, ctx: &egui::Context) {
@@ -1049,87 +1204,139 @@ fn procs_sorted(procs: &mut ProcView, sort: ProcCol, nav: &mut Vec<Nav>) {
     nav.push(Nav::Tab(Tab::Processes));
 }
 
-/// Name, state, OS, uptime, permissions and linked guests.
-fn host_header(
+/// Where a finding leads.
+fn follow(target: Target, procs: &mut ProcView, nav: &mut Vec<Nav>) {
+    match target {
+        Target::Cpu => procs_sorted(procs, ProcCol::Cpu, nav),
+        Target::Ram => procs_sorted(procs, ProcCol::Ram, nav),
+        Target::Gpu => procs_sorted(procs, ProcCol::Gpu, nav),
+        Target::GpuMem => procs_sorted(procs, ProcCol::Vram, nav),
+        Target::Storage => nav.push(Nav::Tab(Tab::Hardware)),
+        Target::Connection => {}
+    }
+}
+
+/// Room for a bar across the available width.
+fn bar_rect(ui: &mut Ui) -> Rect {
+    ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR_H), Sense::hover())
+        .0
+}
+
+/// One side of a bar: its widgets run from the left edge of `rect`, or from
+/// the right one, centred on its height. What does not fit is cut off.
+fn bar_side(ui: &mut Ui, id: &str, rect: Rect, from_right: bool) -> Ui {
+    let rect = rect.shrink2(Vec2::new(8.0, 0.0));
+    let layout = if from_right {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    let mut side = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(layout),
+    );
+    side.set_clip_rect(rect.expand2(Vec2::new(1.0, 0.0)).intersect(ui.clip_rect()));
+    side
+}
+
+/// The host's name, at most `max_width` wide. It opens what the bar has no
+/// room for: state, system, where it is connected, and its linked guests.
+fn host_name(
     ui: &mut Ui,
     s: &HostState,
     row: &HostRow,
-    latest: Option<&HostSummary>,
-    nav: &mut Vec<Nav>,
+    live: Option<&HostSummary>,
+    max_width: f32,
     hide_addresses: bool,
+    nav: &mut Vec<Nav>,
 ) {
     let t = tokens();
-    ui.horizontal(|ui| {
-        ui.set_height(34.0);
-        let (g, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-        paint_status(ui.painter(), g.center(), row.status);
-        ui.label(RichText::new(s.display()).size(18.0).color(t.text));
-        if let Some((name, id, kind)) = &row.parent
-            && crate::widgets::link_button(ui, &format!("{kind} on {name}")).clicked()
-        {
-            nav.push(Nav::Select(id.clone()));
-        }
+    let mut job = egui::text::LayoutJob::single_section(
+        s.display().to_owned(),
+        egui::TextFormat::simple(egui::FontId::proportional(13.5), t.text),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let size = Vec2::new(galley.size().x + 18.0, BAR_H - 8.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s.display()));
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 2, t.hover);
+    }
+    let y = rect.center().y - galley.size().y / 2.0;
+    p.galley(Pos2::new(rect.left() + 3.0, y), galley, t.text);
+    crate::widgets::paint_sort_arrow(
+        p,
+        Pos2::new(rect.right() - 7.0, rect.center().y + 0.5),
+        true,
+        t.muted,
+    );
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(190.0);
         let (state, color) = row.state_text();
-        let r = ui.label(RichText::new(state).color(color));
+        ui.label(RichText::new(state).color(color));
+        if let Some(i) = &s.info {
+            ui.label(dim(&i.os_version));
+        }
+        if let Some(l) = live {
+            ui.label(dim(format!("Up {}", ufmt::duration(l.uptime_secs))));
+        }
         if !hide_addresses {
             match (&s.conn, &s.last_error) {
                 (ConnState::Online { endpoint }, _) => {
-                    r.on_hover_text(format!("Connected to {endpoint}"));
+                    ui.label(dim(format!("Connected to {endpoint}")));
                 }
                 (_, Some(e)) => {
-                    r.on_hover_text(e);
+                    ui.set_max_width(360.0);
+                    ui.add(egui::Label::new(dim(e)).wrap());
                 }
                 _ => {}
             }
         }
-        let mut facts = Vec::new();
-        if let Some(i) = &s.info {
-            facts.push(i.os_version.clone());
-        }
-        if let Some(l) = latest.filter(|_| row.fresh == Freshness::Live) {
-            facts.push(format!("up {}", ufmt::duration(l.uptime_secs)));
-        }
-        if !facts.is_empty() {
-            ui.label(dim(facts.join(" · ")));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !s.entry.linked_guests.is_empty() {
-                let resp = ui.button(format!("Guests ({})", s.entry.linked_guests.len()));
-                egui::Popup::menu(&resp).show(|ui| {
-                    for g in &s.entry.linked_guests {
-                        if ui.button(g).clicked() {
-                            nav.push(Nav::Select(g.clone()));
-                        }
-                    }
-                });
+        if let Some((name, id, kind)) = &row.parent {
+            ui.separator();
+            if ui.button(format!("{kind} on {name}")).clicked() {
+                nav.push(Nav::Select(id.clone()));
             }
-            if let Some(i) = s.info.as_ref().filter(|_| !s.is_local) {
-                agent_menu(ui, s, i, nav);
+        }
+        if !s.entry.linked_guests.is_empty() {
+            ui.separator();
+            ui.label(dim("Linked guests"));
+            for g in &s.entry.linked_guests {
+                if ui.button(g).clicked() {
+                    nav.push(Nav::Select(g.clone()));
+                }
             }
-            if s.info.is_some() || s.is_local {
-                let (text, tip) = if s.allow_actions {
-                    ("Actions enabled", "This agent can end processes")
-                } else {
-                    ("Read-only", "This agent does not accept process actions")
-                };
-                ui.label(RichText::new(text).size(11.5).color(t.muted))
-                    .on_hover_text(tip);
-            }
-        });
+        }
     });
 }
 
-/// The agent's version, and restarting it.
-fn agent_menu(
-    ui: &mut Ui,
-    s: &HostState,
-    info: &flanager_proto::HostStaticInfo,
-    nav: &mut Vec<Nav>,
-) {
+/// The agent's version, what it allows, and restarting it.
+fn agent_menu(ui: &mut Ui, s: &HostState, nav: &mut Vec<Nav>) {
     let button = ui.button("Agent");
     egui::Popup::menu(&button).show(|ui| {
-        let version: String = info.agent_version.chars().take(40).collect();
+        let version: String = match &s.info {
+            Some(i) if !s.is_local => i.agent_version.chars().take(40).collect(),
+            _ => "in this program".into(),
+        };
         ui.label(dim(format!("Version {version}")));
+        let (text, tip) = if s.allow_actions {
+            ("Actions enabled", "This agent can end processes")
+        } else {
+            ("Read-only", "This agent does not accept process actions")
+        };
+        ui.label(dim(text)).on_hover_text(tip);
+        let Some(info) = s.info.as_ref().filter(|_| !s.is_local) else {
+            return;
+        };
         let problem = if !s.conn.is_live() {
             Some("The host is not connected.".to_string())
         } else {
@@ -1154,77 +1361,6 @@ fn agent_menu(
     });
 }
 
-/// Tabs with counts, the action toast and Pause.
-fn tab_row(
-    ui: &mut Ui,
-    s: &HostState,
-    tab: Tab,
-    detail: Option<&HostDetail>,
-    paused_at: Option<Instant>,
-    nav: &mut Vec<Nav>,
-) {
-    let t = tokens();
-    ui.horizontal(|ui| {
-        let procs = detail.map(|d| d.processes.len().to_string());
-        let containers = detail
-            .map(|d| d.containers.len())
-            .filter(|n| *n > 0)
-            .map(|n| n.to_string());
-        let labels = [
-            ("Overview", None),
-            ("Processes", procs),
-            ("Hardware", None),
-            ("Containers", containers),
-        ];
-        let sel = TABS.iter().position(|x| *x == tab).unwrap_or(0);
-        if let Some(i) = tab_strip(ui, &labels, sel) {
-            nav.push(Nav::Tab(TABS[i]));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let can_pause = s.latest.is_some();
-            let (label, tip) = match paused_at {
-                Some(_) => ("Resume", "Show live data again (Space)"),
-                None => ("Pause", "Freeze this host's readings (Space)"),
-            };
-            let btn = if paused_at.is_some() {
-                egui::Button::new(RichText::new(label).color(t.warn))
-                    .stroke(egui::Stroke::new(1.0_f32, t.warn.gamma_multiply(0.6)))
-            } else {
-                egui::Button::new(label)
-            };
-            if ui
-                .add_enabled(can_pause || paused_at.is_some(), btn)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                nav.push(Nav::TogglePause);
-            }
-            if let Some(at) = paused_at {
-                ui.label(
-                    RichText::new(format!("Paused {}", ufmt::ago(at.elapsed().as_secs())))
-                        .size(11.5)
-                        .color(t.warn),
-                );
-            }
-            if let Some(a) = &s.action
-                && a.at.elapsed() < Duration::from_secs(8)
-            {
-                let color = if a.ok { t.ok } else { t.bad };
-                ui.add(
-                    egui::Label::new(RichText::new(&a.message).size(12.0).color(color)).truncate(),
-                )
-                .on_hover_text(&a.message);
-            }
-        });
-    });
-    let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(
-        line.x_range(),
-        line.top(),
-        egui::Stroke::new(1.0_f32, t.separator),
-    );
-}
-
 /// One line of findings for the selected host. Returns the clicked target.
 fn attention_strip(ui: &mut Ui, found: &[Finding]) -> Option<Target> {
     let t = tokens();
@@ -1233,13 +1369,12 @@ fn attention_strip(ui: &mut Ui, found: &[Finding]) -> Option<Target> {
     let color = severity_color(first.severity);
     let frame = egui::Frame::new()
         .fill(color.gamma_multiply(0.08))
-        .stroke(egui::Stroke::new(1.0_f32, t.separator))
-        .corner_radius(3)
+        .stroke(Stroke::new(1.0_f32, t.separator))
         .inner_margin(egui::Margin {
-            left: 12,
+            left: 10,
             right: 8,
-            top: 4,
-            bottom: 4,
+            top: 2,
+            bottom: 2,
         });
     let r = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1265,11 +1400,11 @@ fn attention_strip(ui: &mut Ui, found: &[Finding]) -> Option<Target> {
         });
     });
     ui.painter().vline(
-        r.response.rect.left() + 1.5,
+        r.response.rect.left() + 1.0,
         r.response.rect.y_range(),
-        egui::Stroke::new(3.0_f32, color),
+        Stroke::new(2.0_f32, color),
     );
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     clicked
 }
 
@@ -1413,16 +1548,38 @@ impl FlanagerApp {
         });
 
         let narrow = ctx.content_rect().width() < NARROW;
+        let docked = !narrow && !self.fleet_mode;
         let t = tokens();
+        let selected_row = self
+            .selected
+            .as_ref()
+            .and_then(|id| all.iter().find(|r| &r.id == id))
+            .cloned();
+        // The matrix first: the bar then runs across the workspace only.
+        if docked {
+            let hidden = self.selected.is_some()
+                && !shown.iter().any(|r| Some(&r.id) == self.selected.as_ref());
+            egui::SidePanel::left("host-list")
+                .resizable(true)
+                .default_width(276.0)
+                .width_range(244.0..=420.0)
+                .frame(egui::Frame::new().fill(t.panel))
+                .show(ctx, |ui| self.sidebar(ui, &all, &shown, &issues, hidden));
+        }
         egui::TopBottomPanel::top("top-bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(t.panel)
-                    .inner_margin(egui::Margin::symmetric(12, 2)),
-            )
+            .frame(egui::Frame::new().fill(t.raised))
             .show_separator_line(true)
             .show(ctx, |ui| {
-                self.top_bar(ui, &all, &shown, &issues, narrow);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !docked {
+                    self.fleet_bar(ui, &all, &shown, &issues, false);
+                }
+                if !self.fleet_mode {
+                    if !docked {
+                        crate::widgets::hairline(ui);
+                    }
+                    self.host_bar(ui, selected_row.as_ref());
+                }
                 if !self.fleet.config_messages.is_empty() || self.banner.is_some() {
                     self.banners(ui);
                 }
@@ -1430,7 +1587,7 @@ impl FlanagerApp {
 
         let content_frame = egui::Frame::new()
             .fill(t.bg)
-            .inner_margin(egui::Margin::symmetric(14, 10));
+            .inner_margin(egui::Margin::symmetric(8, 6));
         if self.fleet_mode {
             egui::CentralPanel::default()
                 .frame(content_frame)
@@ -1446,13 +1603,13 @@ impl FlanagerApp {
                             &mut self.tag,
                             &self.tags,
                             focus,
-                            220.0,
+                            260.0,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(dim(format!("{} of {} hosts", shown.len(), all.len())));
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     let mut pick = None;
                     let issues_h = if issues.is_empty() {
                         0.0
@@ -1473,25 +1630,6 @@ impl FlanagerApp {
                     }
                 });
         } else {
-            let selected_row = self
-                .selected
-                .as_ref()
-                .and_then(|id| all.iter().find(|r| &r.id == id))
-                .cloned();
-            if !narrow {
-                let hidden = self.selected.is_some()
-                    && !shown.iter().any(|r| Some(&r.id) == self.selected.as_ref());
-                egui::SidePanel::left("host-list")
-                    .resizable(true)
-                    .default_width(264.0)
-                    .width_range(220.0..=480.0)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(t.panel)
-                            .inner_margin(egui::Margin::symmetric(8, 0)),
-                    )
-                    .show(ctx, |ui| self.sidebar(ui, &shown, hidden));
-            }
             egui::CentralPanel::default()
                 .frame(content_frame)
                 .show(ctx, |ui| self.detail_view(ui, selected_row.as_ref()));

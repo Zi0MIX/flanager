@@ -190,3 +190,209 @@ fn missing_cpu_sample_preserves_layout_without_retaining_values() {
     assert_eq!(hw.offset, 0.);
     assert_eq!(hw.heights[1], 0.);
 }
+
+/// Every text of the tab for `d`, with where it is drawn, in a window tall
+/// enough to show all of it.
+fn texts(d: &HostDetail, width: f32) -> Vec<(String, egui::Pos2)> {
+    let ctx = context();
+    let s = host();
+    let mut hw = Hardware::default();
+    let mut out = None;
+    // The columns settle on their widths in the first frames.
+    for _ in 0..3 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 2400.),
+            )),
+            ..Default::default()
+        };
+        out = Some(ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                hardware_tab(ui, &s, Some(&d.summary), Some(d), &mut hw);
+            });
+        }));
+    }
+    out.unwrap()
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text().to_owned(),
+                t.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find(texts: &[(String, egui::Pos2)], text: &str) -> egui::Pos2 {
+    let mut found = texts.iter().filter(|(k, _)| k == text);
+    let at = found.next().unwrap_or_else(|| panic!("{text:?} missing"));
+    assert!(found.next().is_none(), "{text:?} is drawn twice");
+    at.1
+}
+
+fn cards(n: usize) -> Vec<GpuStats> {
+    (0..n)
+        .map(|i| GpuStats {
+            name: format!("Card {i}"),
+            util_pct: Some(50.),
+            vram_used_bytes: Some(8 << 30),
+            vram_total_bytes: Some(24 << 30),
+            temp_c: Some(60. + i as f32),
+            power_watts: Some(300.),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn disks(n: usize) -> Vec<flanager_proto::DiskStats> {
+    (0..n)
+        .map(|i| flanager_proto::DiskStats {
+            device: format!("disk{i:02}"),
+            read_bps: 1 << 20,
+            write_bps: 1 << 20,
+            busy_pct: Some(10.),
+            temp_c: Some(35.),
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn the_arrangement_follows_what_the_host_has_most_of() {
+    let shape = |gpus, n| {
+        Shape::of(&HostDetail {
+            gpus: cards(gpus),
+            disks: disks(n),
+            ..Default::default()
+        })
+    };
+    assert_eq!(shape(1, 0), Shape::Standard);
+    assert_eq!(shape(1, MANY_DISKS), Shape::Standard);
+    assert_eq!(shape(1, MANY_DISKS + 1), Shape::ManyDrives);
+    assert_eq!(shape(0, 1), Shape::ManyDrives);
+    assert_eq!(shape(2, 1), Shape::MultiGpu);
+    // Cards come first: their table has the width, the disks keep their own.
+    assert_eq!(shape(8, 24), Shape::MultiGpu);
+}
+
+#[test]
+fn several_cards_share_one_table_under_their_totals() {
+    for width in [620., 1040., 1580.] {
+        for n in [2, 4, 8] {
+            let mut d = detail();
+            d.gpus = cards(n);
+            let all = texts(&d, width);
+            find(&all, &format!("GPU ×{n}"));
+            assert!(!all.iter().any(|(k, _)| k == "GPU"), "no single card block");
+            let totals = &all
+                .iter()
+                .find(|(k, _)| k.starts_with("Total util"))
+                .expect("totals of the cards")
+                .0;
+            assert!(totals.contains(&ufmt::pct(50. * n as f32)), "{totals}");
+            assert!(
+                totals.contains(&format!("{:.0} W", 300. * n as f32)),
+                "{totals}"
+            );
+            // One line a card, evenly spaced and in one column.
+            let rows: Vec<egui::Pos2> = (0..n).map(|i| find(&all, &format!("Card {i}"))).collect();
+            for pair in rows.windows(2) {
+                // The names differ by a digit, and so by a pixel in width.
+                assert!((pair[0].x - pair[1].x).abs() < 3., "{rows:?}");
+                assert!((pair[1].y - pair[0].y - 20.).abs() < 0.01, "{rows:?}");
+            }
+            // A reading that goes missing leaves a dash in its place and
+            // moves nothing under the table.
+            let network = find(&all, "eth2");
+            for g in &mut d.gpus {
+                g.temp_c = None;
+                g.power_watts = None;
+                g.vram_used_bytes = None;
+            }
+            let bare = texts(&d, width);
+            assert_eq!(find(&bare, "eth2"), network);
+            assert_eq!(find(&bare, "Card 1"), rows[1]);
+            assert!(!bare.iter().any(|(k, _)| k.ends_with(" W")));
+        }
+    }
+}
+
+#[test]
+fn a_card_far_above_the_others_stands_out() {
+    let level = |temps: &[f32]| gpu_heat(&temps.iter().copied().map(Some).collect::<Vec<_>>());
+    assert_eq!(level(&[60., 61., 62., 63.]), [None; 4]);
+    assert_eq!(
+        level(&[60., 61., 62., 76.]),
+        [None, None, None, Some(Severity::Warn)]
+    );
+    assert_eq!(
+        level(&[70., 81., 93.]),
+        [None, Some(Severity::Warn), Some(Severity::Bad)]
+    );
+    // Two cards have no usual temperature to stand out from.
+    assert_eq!(level(&[40., 70.]), [None; 2]);
+    assert_eq!(
+        gpu_heat(&[None, Some(95.)]),
+        [None, Some(Severity::Bad)],
+        "a card without a reading has no level"
+    );
+}
+
+#[test]
+fn many_drives_get_one_table_across_the_tab() {
+    for (width, sides) in [(620., 1), (1040., 2), (1580., 2)] {
+        for n in [7, 12, 24] {
+            let mut d = detail();
+            d.gpus.clear();
+            d.notes.clear();
+            d.disks = disks(n);
+            d.sensors = vec![flanager_proto::TempSensor {
+                label: "board".into(),
+                temp_c: 40.,
+            }];
+            let all = texts(&d, width);
+            assert!(
+                !all.iter().any(|(k, _)| k.starts_with("GPU")),
+                "a host without cards has no block for them"
+            );
+            find(&all, &format!("Block devices ×{n}"));
+            let headings = all.iter().filter(|(k, _)| k == "DEV").count();
+            assert_eq!(headings, sides, "{width} wide");
+            let rows: Vec<egui::Pos2> =
+                (0..n).map(|i| find(&all, &format!("disk{i:02}"))).collect();
+            // Each side holds its share of the devices, one line each.
+            let per_side = n.div_ceil(sides);
+            for (i, at) in rows.iter().enumerate() {
+                let first = rows[i % per_side];
+                assert_eq!(at.y, first.y, "disk {i} of {n}, {width} wide");
+                assert_eq!(at.x > first.x, i >= per_side);
+            }
+            for pair in rows[..per_side].windows(2) {
+                assert!((pair[1].y - pair[0].y - LINE).abs() < 0.01, "{rows:?}");
+            }
+            // Readings that go missing change no line's place.
+            let sensors = find(&all, "board");
+            for disk in &mut d.disks {
+                disk.temp_c = None;
+                disk.busy_pct = None;
+            }
+            let bare = texts(&d, width);
+            assert_eq!(find(&bare, "board"), sensors);
+            assert_eq!(find(&bare, "disk03"), rows[3]);
+        }
+    }
+}
+
+#[test]
+fn a_few_disks_stay_with_their_mounts() {
+    let mut d = detail();
+    d.disks = disks(MANY_DISKS);
+    let all = texts(&d, 1040.);
+    find(&all, "Storage");
+    find(&all, "GPU");
+    assert!(!all.iter().any(|(k, _)| k.starts_with("Block devices")));
+    assert_eq!(all.iter().filter(|(k, _)| k == "DEV").count(), 1);
+}

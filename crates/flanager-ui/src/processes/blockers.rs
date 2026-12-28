@@ -33,13 +33,13 @@ impl ProcView {
     }
 }
 
-pub(super) fn button(ui: &mut Ui, p: &ProcessRow, host: &HostCtx) -> bool {
+pub(super) fn button(ui: &mut Ui, p: &ProcessRow, host: &HostCtx, label: &str) -> bool {
     let available = host.inspect.and(if p.start_time_unix == 0 {
         Err("Process identity unavailable")
     } else {
         Ok(())
     });
-    ui.add_enabled(available.is_ok(), egui::Button::new("Find blockers"))
+    ui.add_enabled(available.is_ok(), egui::Button::new(label))
         .on_disabled_hover_text(available.err().unwrap_or_default())
         .on_hover_text("Check what this process is waiting for and who holds a reference to it")
         .clicked()

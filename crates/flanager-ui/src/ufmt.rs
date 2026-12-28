@@ -165,6 +165,16 @@ pub fn duration(secs: u64) -> String {
     }
 }
 
+/// The largest unit alone, for tight places: `"14d"`, `"5h"`, `"42m"`.
+pub fn duration_short(secs: u64) -> String {
+    match secs {
+        86_400.. => format!("{}d", secs / 86_400),
+        3600.. => format!("{}h", secs / 3600),
+        60.. => format!("{}m", secs / 60),
+        _ => format!("{secs}s"),
+    }
+}
+
 /// `"just now"`, `"12s ago"`, `"2h 14m ago"`.
 pub fn ago(secs: u64) -> String {
     if secs < 3 {
@@ -244,6 +254,9 @@ mod tests {
         assert_eq!(duration(7200 + 300), "2h 5m");
         assert_eq!(duration(86_400), "1d");
         assert_eq!(duration(90_000), "1d 1h");
+        assert_eq!(duration_short(14 * 86_400 + 7200), "14d");
+        assert_eq!(duration_short(7200 + 300), "2h");
+        assert_eq!(duration_short(59), "59s");
         assert_eq!(ago(1), "just now");
         assert_eq!(ago(7200), "2h ago");
     }

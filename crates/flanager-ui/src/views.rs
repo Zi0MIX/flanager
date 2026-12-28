@@ -1,6 +1,6 @@
-//! Host rows shared by the sidebar and the fleet table, and the Hardware and
-//! Containers tabs, the per-core strip and the connection block shown for a
-//! host that is not connected.
+//! Host rows shared by the fleet matrix and the fleet table, the Hardware
+//! and Containers tabs, the per-core strips and the connection block shown
+//! for a host that is not connected.
 
 #[cfg(test)]
 mod hardware_tests;
@@ -19,7 +19,8 @@ use crate::model::{ConnState, Freshness, HostState};
 use crate::theme::tokens;
 use crate::ufmt;
 use crate::widgets::{
-    Status, dim, kv, mono_font, paint_meter, paint_status, paint_text, section, severity_color,
+    Gauge, LINE, Status, block_title, cell_text, dim, gauges, kv_line, matrix, mcol, mono_font,
+    paint_meter, paint_status, paint_text, severity_color, stats,
 };
 
 /// Point-in-time copy of what the host list and fleet table display.
@@ -46,6 +47,10 @@ pub struct HostRow {
     /// Sustained capacity flags from the host's watch.
     pub ram_level: Option<Severity>,
     pub gpu_mem_level: Option<Severity>,
+    /// Logical processors, once the host has said.
+    pub cores: Option<u16>,
+    /// Every graphics card the host last described was powered down.
+    pub gpu_asleep: bool,
 }
 
 impl HostRow {
@@ -87,6 +92,8 @@ impl HostRow {
             error: s.last_error.clone(),
             ram_level: watch.and_then(|w| w.ram_level()),
             gpu_mem_level: watch.and_then(|w| w.gpu_mem_level()),
+            cores: s.info.as_ref().map(|i| i.logical_cores),
+            gpu_asleep: s.detail.as_ref().is_some_and(|d| gpus_asleep(d)),
         }
     }
 
@@ -119,6 +126,17 @@ impl HostRow {
     pub fn state_text(&self) -> (String, Color32) {
         state_text(&self.conn, self.fresh, self.seen_ago)
     }
+}
+
+/// The host has graphics cards and none of them is awake: each is named in
+/// a note that says it is powered down.
+pub fn gpus_asleep(d: &HostDetail) -> bool {
+    let asleep = d
+        .notes
+        .iter()
+        .filter(|n| flanager_collect::gpu::is_asleep_note(n))
+        .count();
+    asleep > 0 && d.gpus.iter().all(|g| g.util_pct.is_none())
 }
 
 pub fn state_text(conn: &ConnState, fresh: Freshness, seen_ago: Option<u64>) -> (String, Color32) {
@@ -225,6 +243,92 @@ pub fn core_strip(ui: &mut Ui, cores: &[f32], max_rows: usize) {
     }
 }
 
+/// The processor's vital signs, from whichever source the host has.
+pub struct CpuVitals {
+    pub temp: Option<f32>,
+    /// Temperature at which the processor throttles.
+    pub limit: Option<f32>,
+    pub watts: Option<f32>,
+    pub mhz: Option<f32>,
+    pub volts: Option<f32>,
+}
+
+impl CpuVitals {
+    pub fn of(latest: Option<&HostSummary>, d: Option<&HostDetail>) -> Self {
+        let ryzen = d.and_then(|d| d.ryzen.as_deref());
+        let pawnio = d.and_then(|d| d.pawnio.as_deref());
+        let linux = d.and_then(|d| d.linux_cpu.as_deref());
+        Self {
+            temp: latest.and_then(|l| l.cpu_temp_c),
+            limit: ryzen.and_then(|r| r.thermal_limit_c),
+            watts: ryzen
+                .and_then(|r| r.ppt_watts.value)
+                .or(pawnio.and_then(|p| p.package_watts))
+                .or(linux.and_then(|l| l.package_watts)),
+            mhz: ryzen
+                .and_then(|r| r.peak_mhz)
+                .or(d.and_then(|d| d.cpu_freq_mhz).map(|f| f as f32)),
+            volts: pawnio
+                .and_then(|p| p.core_voltage)
+                .or(ryzen.and_then(|r| r.average_voltage))
+                .or(linux.and_then(|l| l.core_voltage)),
+        }
+    }
+
+    /// `"62 / 95 °C"` with the limit, `"62 °C"` without.
+    pub fn temp_text(&self) -> String {
+        match (self.temp, self.limit) {
+            (Some(c), Some(limit)) => format!("{c:.0} / {limit:.0} °C"),
+            (Some(c), None) => ufmt::temp(c),
+            _ => ufmt::MISSING.into(),
+        }
+    }
+
+    /// Warm within 10 °C of the limit, hot within 3 °C.
+    pub fn temp_color(&self) -> Color32 {
+        let t = tokens();
+        let limit = self.limit.unwrap_or(98.0);
+        self.temp.map_or(t.text, |c| {
+            capacity_color(c, limit - 10.0, limit - 3.0, t.text)
+        })
+    }
+}
+
+/// Per-core utilization as one thin bar each, in a strip `height` tall.
+/// The strip keeps its place while the host has not said yet.
+pub fn core_bars(ui: &mut Ui, cores: &[f32], height: f32) {
+    let t = tokens();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let n = cores.len();
+    if n == 0 || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let gap = if w / n as f32 >= 6.0 { 2.0 } else { 1.0 };
+    let bar_w = ((w - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
+    let bar = |i: usize| {
+        egui::Rect::from_min_size(
+            rect.min + Vec2::new(i as f32 * (bar_w + gap), 2.0),
+            Vec2::new(bar_w, height - 4.0),
+        )
+    };
+    let p = ui.painter();
+    for (i, v) in cores.iter().enumerate() {
+        let r = bar(i);
+        p.rect_filled(r, 0, t.inset);
+        let f = (v / 100.0).clamp(0.0, 1.0);
+        if f > 0.0 {
+            let mut fill = r;
+            fill.set_top(r.bottom() - (r.height() * f).max(1.0));
+            p.rect_filled(fill, 0, load_shade(t.cpu, *v));
+        }
+    }
+    if let Some(pos) = resp.hover_pos() {
+        let i = (((pos.x - rect.left()) / (bar_w + gap)) as usize).min(n - 1);
+        resp.on_hover_text_at_pointer(format!("Core {i}: {:.1}%", cores[i]));
+    }
+}
+
 /// The block shown above the tabs while a remote host is not connected.
 /// Returns true when "Reconnect now" was clicked.
 pub fn connection_block(ui: &mut Ui, s: &HostState, hide_addresses: bool) -> bool {
@@ -238,19 +342,18 @@ pub fn connection_block(ui: &mut Ui, s: &HostState, hide_addresses: bool) -> boo
     let frame = egui::Frame::new()
         .fill(t.panel)
         .stroke(egui::Stroke::new(1.0_f32, t.separator))
-        .corner_radius(4)
         .inner_margin(egui::Margin {
-            left: 14,
-            right: 12,
-            top: 10,
-            bottom: 10,
+            left: 12,
+            right: 10,
+            top: 6,
+            bottom: 6,
         });
     let r = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (g, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
             paint_status(ui.painter(), g.center(), status);
-            ui.label(RichText::new(title).size(14.0).color(color));
+            ui.label(RichText::new(title).size(13.5).color(color));
             let seen = match s.seconds_since_seen() {
                 Some(a) => format!("Last data {}", ufmt::ago(a)),
                 None => "No data received yet".into(),
@@ -286,55 +389,14 @@ pub fn connection_block(ui: &mut Ui, s: &HostState, hide_addresses: bool) -> boo
         }
     });
     ui.painter().vline(
-        r.response.rect.left() + 1.5,
-        r.response.rect.y_range().shrink(1.0),
-        egui::Stroke::new(3.0_f32, color),
+        r.response.rect.left() + 1.0,
+        r.response.rect.y_range(),
+        egui::Stroke::new(2.0_f32, color),
     );
     clicked
 }
 
-fn hw_grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .spacing([16.0, 5.0])
-        .show(ui, add);
-}
-
-fn capacity_bar(ui: &mut Ui, used: u64, total: u64, color: Color32, warn: f32, bad: f32) {
-    let t = tokens();
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-    let pct = if total > 0 {
-        used as f32 / total as f32 * 100.0
-    } else {
-        0.0
-    };
-    let col = capacity_color(pct, warn, bad, color);
-    let p = ui.painter();
-    paint_text(
-        p,
-        rect.left_top(),
-        Align2::LEFT_TOP,
-        &ufmt::cap_pair(used, total),
-        mono_font(12.0),
-        t.text,
-        w * 0.7,
-    );
-    paint_text(
-        p,
-        rect.right_top(),
-        Align2::RIGHT_TOP,
-        &ufmt::pct(pct),
-        mono_font(12.0),
-        if col == color { t.text2 } else { col },
-        w * 0.3,
-    );
-    let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 4.0), Sense::hover());
-    paint_meter(ui.painter(), bar, pct / 100.0, col);
-    ui.add_space(4.0);
-}
-
-/// One Hardware card, drawn into the column it lands in.
+/// One Hardware block, drawn into the column it lands in.
 type Card<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
 /// Only keep explicit reveals for this visit to Hardware. Never pass the
@@ -362,7 +424,7 @@ impl Hardware {
 }
 
 /// Reserve the observed height of a live section until the user scrolls
-/// back to the top. Keep interactive expanders outside the reservation.
+/// back to the top.
 fn live_section(ui: &mut Ui, height: &mut f32, add: impl FnOnce(&mut Ui)) {
     let start = ui.cursor().top();
     add(ui);
@@ -374,7 +436,87 @@ fn live_section(ui: &mut Ui, height: &mut f32, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-/// Hardware tab: cards in one to three columns depending on width.
+/// How the tab is arranged, by what the host has most of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// One graphics card and a handful of disks: processor beside card and
+    /// memory, over storage, network and sensors.
+    Standard,
+    /// Several cards: all of them in one table across the top.
+    MultiGpu,
+    /// Many disks, or no card at all: mounts and system first, then every
+    /// block device in one table.
+    ManyDrives,
+}
+
+impl Shape {
+    fn of(d: &HostDetail) -> Self {
+        if d.gpus.len() >= 2 {
+            Shape::MultiGpu
+        } else if d.disks.len() > MANY_DISKS || d.gpus.is_empty() {
+            Shape::ManyDrives
+        } else {
+            Shape::Standard
+        }
+    }
+}
+
+/// More disks than this get the table across the tab.
+const MANY_DISKS: usize = 6;
+/// Space between two columns, with the hairline in its middle.
+const GUTTER: f32 = 17.0;
+/// Space under a block.
+const BLOCK_GAP: f32 = 8.0;
+
+/// Columns of blocks side by side with hairlines between them; in a narrow
+/// tab one block under the other.
+fn band(ui: &mut Ui, wide: bool, columns: Vec<Vec<Card<'_>>>) {
+    let t = tokens();
+    let columns: Vec<_> = columns.into_iter().filter(|c| !c.is_empty()).collect();
+    if columns.is_empty() {
+        return;
+    }
+    let n = columns.len();
+    if !wide || n == 1 {
+        for card in columns.into_iter().flatten() {
+            card(ui);
+            ui.add_space(BLOCK_GAP);
+        }
+        return;
+    }
+    let area = ui.available_rect_before_wrap();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = GUTTER;
+        ui.columns(n, |uis| {
+            for (ui, cards) in uis.iter_mut().zip(columns) {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                for card in cards {
+                    card(ui);
+                    ui.add_space(BLOCK_GAP);
+                }
+            }
+        });
+    });
+    let bottom = ui.cursor().top() - BLOCK_GAP;
+    let step = (area.width() + GUTTER) / n as f32;
+    for i in 1..n {
+        ui.painter().vline(
+            (area.left() + i as f32 * step - GUTTER / 2.0).round() + 0.5,
+            area.top()..=bottom,
+            egui::Stroke::new(1.0_f32, t.separator),
+        );
+    }
+}
+
+/// A hairline between two bands.
+fn divider(ui: &mut Ui) {
+    crate::widgets::hairline(ui);
+    ui.add_space(BLOCK_GAP - 2.0);
+}
+
+/// Hardware tab: a line of system facts, then dense blocks arranged by
+/// what the host has (see [`Shape`]). Every live reading has a fixed place
+/// and shows a dash while it is missing, so nothing below it moves.
 pub fn hardware_tab(
     ui: &mut Ui,
     s: &HostState,
@@ -382,13 +524,6 @@ pub fn hardware_tab(
     d: Option<&HostDetail>,
     state: &mut Hardware,
 ) {
-    let cols = if ui.available_width() >= 1500.0 {
-        3
-    } else if ui.available_width() >= 760.0 {
-        2
-    } else {
-        1
-    };
     let top = ui.cursor().top();
     let width = ui.available_width();
     let bottom = ui.available_rect_before_wrap().bottom();
@@ -405,154 +540,95 @@ pub fn hardware_tab(
         if viewport.top() <= 0. || !same_size {
             state.heights = [0.; 4];
         }
-        let [cpu_height, sensor_block, memory_height, gpu_height] = &mut state.heights;
-        let addresses = &mut state.addresses;
-        let mut cards: Vec<Card<'_>> = Vec::new();
-        if let Some(i) = &s.info {
-            cards.push(Box::new(move |ui: &mut Ui| {
-                section(ui, "System", |ui| {
-                    hw_grid(ui, "hw-sys", |ui| {
-                        kv(ui, "Hostname", i.hostname.as_str());
-                        kv(ui, "OS", i.os_version.as_str());
-                        kv(ui, "Kernel", i.kernel_version.as_str());
-                        if let Some(l) = latest {
-                            kv(ui, "Uptime", ufmt::duration(l.uptime_secs));
-                        }
-                        kv(
-                            ui,
-                            "Agent",
-                            if s.is_local {
-                                "in-process".to_string()
-                            } else {
-                                i.agent_version.clone()
-                            },
-                        );
-                        kv(
-                            ui,
-                            "Process actions",
-                            if s.allow_actions {
-                                "enabled"
-                            } else {
-                                "read-only"
-                            },
-                        );
-                    });
-                });
-            }));
-            cards.push(Box::new(move |ui: &mut Ui| {
-                section(ui, "CPU", |ui| {
-                    hw_grid(ui, "hw-cpu", |ui| {
-                        kv(ui, "Model", i.cpu_model.as_str());
-                        kv(
-                            ui,
-                            "Cores",
-                            format!("{} physical, {} logical", i.physical_cores, i.logical_cores),
-                        );
-                        if let Some(d) = d {
-                            kv(
-                                ui,
-                                "Clock",
-                                ufmt::opt(d.cpu_freq_mhz, |f| format!("{f} MHz")),
-                            );
-                            if let Some([a, b, c]) = d.load_avg {
-                                kv(ui, "Load 1/5/15 min", format!("{a:.2}  {b:.2}  {c:.2}"));
-                            }
-                        }
-                        let temp = latest.and_then(|l| l.cpu_temp_c);
-                        let thermal = d.and_then(|d| d.ryzen.as_ref()?.thermal_limit_c);
-                        if let (Some(v), Some(limit)) = (temp, thermal) {
-                            kv(
-                                ui,
-                                "Package / limit",
-                                format!("{} / {}", ufmt::temp(v), ufmt::temp(limit)),
-                            );
-                        } else {
-                            kv(ui, "Package temperature", ufmt::opt(temp, ufmt::temp));
-                        }
-                    });
-                    if let Some(d) = d {
-                        ui.add_space(6.0);
-                        core_strip(ui, &d.cpu_per_core_pct, 8);
-                        let start = ui.cursor().top();
-                        if let Some(stats) = &d.ryzen {
-                            ryzen::cpu(
-                                ui,
-                                stats,
-                                d.pawnio.as_deref(),
-                                d.local_sensor_service,
-                                cpu_height,
-                            );
-                        }
-                        if let Some(stats) = &d.linux_cpu {
-                            ryzen::linux(ui, stats, d.local_sensor_service, cpu_height);
-                        }
-                        if let Some(note) = d.notes.iter().find(|n| n.starts_with("Ryzen:")) {
-                            ui.label(dim(note));
-                        }
-                        // A whole sample may be missing while the worker is
-                        // busy. On valid samples always follow manual collapse.
-                        if d.ryzen.is_some() || d.linux_cpu.is_some() {
-                            *sensor_block = ui.min_rect().bottom() - start;
-                        } else if *sensor_block > 0. {
-                            ui.expand_to_include_y(start + *sensor_block);
-                        }
-                    }
-                });
-            }));
-        }
-        if let Some(d) = d {
-            cards.push(Box::new(move |ui: &mut Ui| {
-                live_section(ui, memory_height, |ui| memory_card(ui, d))
-            }));
-            cards.push(Box::new(move |ui: &mut Ui| {
-                live_section(ui, gpu_height, |ui| gpu_card(ui, d))
-            }));
-            cards.push(Box::new(move |ui: &mut Ui| storage_card(ui, d)));
-            cards.push(Box::new(move |ui: &mut Ui| network_card(ui, d, addresses)));
-            if !d.sensors.is_empty() {
-                cards.push(Box::new(move |ui: &mut Ui| {
-                    section(ui, "Temperatures", |ui| {
-                        hw_grid(ui, "hw-sensors", |ui| {
-                            for t in &d.sensors {
-                                kv(ui, &t.label, ufmt::temp(t.temp_c));
-                            }
-                        });
-                    });
-                }));
-            }
-            if !d.notes.is_empty() {
-                cards.push(Box::new(move |ui: &mut Ui| {
-                    section(ui, "What this agent cannot see", |ui| {
-                        for n in &d.notes {
-                            ui.add(egui::Label::new(dim(n)).wrap());
-                        }
-                    });
-                }));
-            }
-        }
-        if cards.is_empty() {
+        if s.info.is_none() && d.is_none() {
             ui.add_space(12.0);
             ui.label(dim("Hardware details appear once the host has connected."));
             return;
         }
-        let mut columns: Vec<Vec<Card<'_>>> = (0..cols).map(|_| Vec::new()).collect();
-        for (i, c) in cards.into_iter().enumerate() {
-            columns[i % cols].push(c);
-        }
-        ui.columns(cols, |uis| {
-            for (ui, cards) in uis.iter_mut().zip(columns) {
-                for c in cards {
-                    c(ui);
-                    ui.add_space(10.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let [cpu_height, sensor_block, memory_height, gpu_height] = &mut state.heights;
+        let addresses = &mut state.addresses;
+        let wide = ui.available_width() >= 760.0;
+        let three = ui.available_width() >= 1040.0;
+        spec_strip(ui, s, latest, d);
+        ui.add_space(BLOCK_GAP - 2.0);
+
+        let info = s.info.as_ref();
+        let cpu: Card<'_> =
+            Box::new(move |ui| cpu_block(ui, info, latest, d, cpu_height, sensor_block));
+        match d {
+            None => {
+                band(ui, wide, vec![vec![cpu]]);
+                ui.label(dim(
+                    "Live hardware readings appear once the host is connected.",
+                ));
+            }
+            Some(d) => {
+                let shape = Shape::of(d);
+                let memory: Card<'_> =
+                    Box::new(move |ui| live_section(ui, memory_height, |ui| memory_block(ui, d)));
+                let gpu: Card<'_> = Box::new(move |ui| {
+                    live_section(ui, gpu_height, |ui| match shape {
+                        Shape::MultiGpu => gpu_matrix(ui, d),
+                        _ => gpu_block(ui, d),
+                    })
+                });
+                let storage: Card<'_> =
+                    Box::new(move |ui| storage_block(ui, d, shape != Shape::ManyDrives));
+                let network: Card<'_> = Box::new(move |ui| network_card(ui, d, addresses));
+                // A host without sensors has no block for them.
+                let mut sensors: Vec<Card<'_>> = Vec::new();
+                if !d.sensors.is_empty() {
+                    sensors.push(Box::new(move |ui| sensors_block(ui, d)));
+                }
+                match shape {
+                    Shape::Standard => {
+                        band(ui, wide, vec![vec![cpu], vec![gpu, memory]]);
+                        divider(ui);
+                        let columns = if three {
+                            vec![vec![storage], vec![network], sensors]
+                        } else {
+                            let mut left = vec![storage];
+                            left.extend(sensors);
+                            vec![left, vec![network]]
+                        };
+                        band(ui, wide, columns);
+                    }
+                    Shape::MultiGpu => {
+                        gpu(ui);
+                        ui.add_space(BLOCK_GAP);
+                        divider(ui);
+                        let mut right = vec![storage, network];
+                        right.extend(sensors);
+                        band(ui, wide, vec![vec![cpu, memory], right]);
+                    }
+                    Shape::ManyDrives => {
+                        band(ui, wide, vec![vec![storage], vec![cpu, memory, network]]);
+                        if !d.disks.is_empty() {
+                            divider(ui);
+                            disks_block(ui, d, wide);
+                            ui.add_space(BLOCK_GAP);
+                        }
+                        if !d.gpus.is_empty() || !sensors.is_empty() {
+                            divider(ui);
+                            let cards = if d.gpus.is_empty() { vec![] } else { vec![gpu] };
+                            band(ui, wide, vec![cards, sensors]);
+                        }
+                    }
+                }
+                if !d.notes.is_empty() {
+                    divider(ui);
+                    block_title(ui, "What this agent cannot see", "", false);
+                    ui.add_space(2.0);
+                    for n in &d.notes {
+                        ui.add(egui::Label::new(dim(n)).wrap());
+                    }
+                    ui.add_space(BLOCK_GAP);
                 }
             }
-        });
-        if d.is_none() {
-            ui.label(dim(
-                "Live hardware readings appear once the host is connected.",
-            ));
-        } else if viewport.top() > 0. && same_size {
-            // A shorter notes/sensors card can clamp the scroll offset for
+        }
+        if d.is_some() && viewport.top() > 0. && same_size {
+            // A shorter block of notes can clamp the scroll offset for
             // good. Keep only the already visible space, relinquishing it
             // as the user scrolls up. Never leave a blank viewport.
             let limit = ui.min_size().y + viewport.height() * 0.5;
@@ -565,95 +641,448 @@ pub fn hardware_tab(
     state.offset = out.state.offset.y;
 }
 
-fn memory_card(ui: &mut Ui, d: &HostDetail) {
+/// One line of facts that do not change while the host runs: system,
+/// kernel, platform, caches, agent and what it allows.
+fn spec_strip(ui: &mut Ui, s: &HostState, latest: Option<&HostSummary>, d: Option<&HostDetail>) {
     let t = tokens();
-    section(ui, "Memory", |ui| {
-        let m = &d.memory;
-        capacity_bar(
-            ui,
-            m.used_bytes,
-            m.total_bytes,
-            t.ram,
-            attention::RAM_WARN,
-            attention::RAM_BAD,
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if let Some(i) = &s.info {
+        facts.push(("OS", i.os_version.clone()));
+        facts.push(("KERNEL", i.kernel_version.clone()));
+    }
+    if let Some(info) = d.and_then(|d| d.ryzen.as_deref()).map(|r| &r.info) {
+        if !info.socket.is_empty() {
+            facts.push(("SOCKET", info.socket.clone()));
+        }
+        if !info.chipset.is_empty() {
+            facts.push(("CHIPSET", info.chipset.clone()));
+        }
+        let cache: Vec<String> = ["L2", "L3"]
+            .into_iter()
+            .zip(&info.cache_kib[2..])
+            .filter_map(|(name, kib)| {
+                Some(format!(
+                    "{name} {}",
+                    ufmt::cap_short(u64::from((*kib)?) * 1024)
+                ))
+            })
+            .collect();
+        if !cache.is_empty() {
+            facts.push(("CACHE", cache.join(" ")));
+        }
+    }
+    if let Some(i) = &s.info {
+        let agent = if s.is_local {
+            "in-process".to_string()
+        } else {
+            i.agent_version.chars().take(24).collect()
+        };
+        facts.push(("AGENT", agent));
+    }
+    let actions = if s.allow_actions {
+        "enabled"
+    } else {
+        "read-only"
+    };
+    facts.push(("ACTIONS", actions.into()));
+    if let Some(l) = latest {
+        facts.push(("UP", ufmt::duration(l.uptime_secs)));
+    }
+    let mut job = egui::text::LayoutJob::default();
+    for (i, (name, value)) in facts.iter().enumerate() {
+        let lead = if i == 0 { 0.0 } else { 16.0 };
+        job.append(
+            name,
+            lead,
+            egui::TextFormat {
+                valign: egui::Align::Center,
+                ..egui::TextFormat::simple(crate::widgets::prop_font(10.0), t.muted)
+            },
         );
-        hw_grid(ui, "hw-mem", |ui| {
-            if let Some(stats) = &d.ryzen {
-                ryzen::memory(ui, stats);
+        job.append(
+            value,
+            5.0,
+            egui::TextFormat {
+                valign: egui::Align::Center,
+                ..egui::TextFormat::simple(mono_font(11.5), t.text2)
+            },
+        );
+    }
+    job.wrap = egui::text::TextWrapping {
+        max_width: w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let p = ui.painter();
+    let galley = p.layout_job(job);
+    let cut = galley.elided;
+    let y = rect.center().y - galley.size().y / 2.0 - 0.5;
+    p.galley(egui::pos2(rect.left(), y), galley, t.text2);
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0_f32, t.separator),
+    );
+    if cut {
+        resp.on_hover_ui(|ui| {
+            for (name, value) in &facts {
+                ui.label(format!("{name}  {value}"));
             }
-            kv(ui, "Available", ufmt::cap(m.available_bytes));
-            kv(ui, "Cached", ufmt::opt(m.cached_bytes, ufmt::cap));
-            kv(
-                ui,
-                "Committed",
-                match (m.committed_bytes, m.commit_limit_bytes) {
-                    (Some(c), Some(l)) => ufmt::cap_pair(c, l),
-                    (Some(c), None) => ufmt::cap(c),
-                    _ => ufmt::MISSING.into(),
-                },
-            );
-            kv(
-                ui,
-                "Swap",
-                if m.swap_total_bytes > 0 {
-                    ufmt::cap_pair(m.swap_used_bytes, m.swap_total_bytes)
-                } else {
-                    "none".into()
-                },
-            );
         });
-    });
+    }
 }
 
-fn gpu_card(ui: &mut Ui, d: &HostDetail) {
+/// Width of the keys in the blocks' lines.
+const KEY_W: f32 = 104.0;
+
+fn cpu_block(
+    ui: &mut Ui,
+    info: Option<&flanager_proto::HostStaticInfo>,
+    latest: Option<&HostSummary>,
+    d: Option<&HostDetail>,
+    cpu_height: &mut f32,
+    sensor_block: &mut f32,
+) {
+    let cores = info.map(|i| format!("{}C / {}T", i.physical_cores, i.logical_cores));
+    block_title(ui, "CPU", cores.as_deref().unwrap_or(""), false);
+    if let Some(i) = info {
+        kv_line(ui, KEY_W, "Model", &i.cpu_model).on_hover_text(&i.cpu_model);
+    }
+    let vitals = CpuVitals::of(latest, d);
+    kv_line(ui, KEY_W, "Package", &vitals.temp_text());
+    let Some(d) = d else {
+        return;
+    };
+    kv_line(
+        ui,
+        KEY_W,
+        "Clock",
+        &ufmt::opt(d.cpu_freq_mhz, |f| format!("{f} MHz")),
+    );
+    if let Some([a, b, c]) = d.load_avg {
+        kv_line(
+            ui,
+            KEY_W,
+            "Load 1/5/15 min",
+            &format!("{a:.2}  {b:.2}  {c:.2}"),
+        );
+    }
+    ui.add_space(4.0);
+    core_strip(ui, &d.cpu_per_core_pct, 8);
+    let start = ui.cursor().top();
+    if let Some(stats) = &d.ryzen {
+        ryzen::cpu(
+            ui,
+            stats,
+            d.pawnio.as_deref(),
+            d.local_sensor_service,
+            cpu_height,
+        );
+    }
+    if let Some(stats) = &d.linux_cpu {
+        ryzen::linux(ui, stats, d.local_sensor_service, cpu_height);
+    }
+    if let Some(note) = d.notes.iter().find(|n| n.starts_with("Ryzen:")) {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(dim(note)).wrap());
+    }
+    // A whole sample may be missing while the worker is busy: its readings
+    // go, their room stays.
+    let used = ui.cursor().top() - start;
+    if d.ryzen.is_some() || d.linux_cpu.is_some() {
+        *sensor_block = used;
+    } else if used < *sensor_block {
+        ui.add_space(*sensor_block - used);
+    }
+}
+
+fn memory_block(ui: &mut Ui, d: &HostDetail) {
     let t = tokens();
-    section(ui, "GPU", |ui| {
-        if d.gpus.is_empty() {
-            ui.label(dim("No GPU telemetry on this host."));
-            return;
+    let m = &d.memory;
+    let pct = if m.total_bytes > 0 {
+        m.used_bytes as f32 / m.total_bytes as f32 * 100.0
+    } else {
+        0.0
+    };
+    block_title(ui, "Memory", &ufmt::pct(pct), false);
+    gauges(
+        ui,
+        1,
+        &[Gauge {
+            label: "Used",
+            value: ufmt::cap_pair(m.used_bytes, m.total_bytes),
+            frac: Some(pct / 100.0),
+            color: capacity_color(pct, attention::RAM_WARN, attention::RAM_BAD, t.ram),
+        }],
+    );
+    kv_line(ui, KEY_W, "Available", &ufmt::cap(m.available_bytes));
+    kv_line(ui, KEY_W, "Cached", &ufmt::opt(m.cached_bytes, ufmt::cap));
+    kv_line(
+        ui,
+        KEY_W,
+        "Committed",
+        &match (m.committed_bytes, m.commit_limit_bytes) {
+            (Some(c), Some(l)) => ufmt::cap_pair(c, l),
+            (Some(c), None) => ufmt::cap(c),
+            _ => ufmt::MISSING.into(),
+        },
+    );
+    kv_line(
+        ui,
+        KEY_W,
+        "Swap",
+        &if m.swap_total_bytes > 0 {
+            ufmt::cap_pair(m.swap_used_bytes, m.swap_total_bytes)
+        } else {
+            "none".into()
+        },
+    );
+    if let Some(stats) = &d.ryzen {
+        ryzen::memory(ui, stats);
+    }
+}
+
+/// Load on a card no host process owns, added up: `"50% util · 1.2 GiB"`.
+fn unattributed<'a>(gpus: impl Iterator<Item = &'a flanager_proto::GpuStats>) -> String {
+    let (mut util, mut vram) = (None, None);
+    for g in gpus {
+        if let Some(u) = g.unattributed_util_pct {
+            util = Some(util.unwrap_or(0.0) + u);
         }
-        let virt = d.processes.iter().any(|p| {
-            matches!(
-                p.context,
-                ProcessContext::Wsl { .. } | ProcessContext::Vm { .. }
-            )
-        });
-        for (n, g) in d.gpus.iter().enumerate() {
-            if n > 0 {
-                ui.add_space(6.0);
-            }
-            ui.label(RichText::new(&g.name).color(t.text));
-            if let (Some(u), Some(tot)) = (g.vram_used_bytes, g.vram_total_bytes) {
-                capacity_bar(ui, u, tot, t.gpu_mem, attention::GPU_MEM_WARN, 101.0);
-            }
-            hw_grid(ui, &format!("hw-gpu-{n}"), |ui| {
-                kv(ui, "Utilization", ufmt::opt(g.util_pct, ufmt::pct));
-                kv(ui, "Temperature", ufmt::opt(g.temp_c, ufmt::temp));
-                kv(
-                    ui,
-                    "Power",
+        if let Some(v) = g.unattributed_vram_bytes {
+            vram = Some(vram.unwrap_or(0) + v);
+        }
+    }
+    if util.is_none() && vram.is_none() {
+        return ufmt::MISSING.into();
+    }
+    format!(
+        "{} util · {}",
+        ufmt::opt(util, ufmt::pct),
+        ufmt::opt(vram, ufmt::cap)
+    )
+}
+
+const UNATTRIBUTED_TIP: &str = "Device load no verified host process owns, for example a CUDA job \
+     inside WSL2 or a VM. It is shown here, not blamed on a host process.";
+
+/// What a card's load cell says: its load, that it sleeps, or a dash.
+fn gpu_load_text(g: &flanager_proto::GpuStats, asleep: bool) -> String {
+    match g.util_pct {
+        Some(v) => ufmt::pct(v),
+        None if asleep => "zzz".into(),
+        None => ufmt::MISSING.into(),
+    }
+}
+
+/// Each graphics card with its memory, load, temperature and power.
+fn gpu_block(ui: &mut Ui, d: &HostDetail) {
+    let t = tokens();
+    block_title(ui, "GPU", "", false);
+    if d.gpus.is_empty() {
+        ui.label(dim("No GPU telemetry on this host."));
+        return;
+    }
+    let asleep = gpus_asleep(d);
+    for (n, g) in d.gpus.iter().enumerate() {
+        if n > 0 {
+            ui.add_space(6.0);
+        }
+        let (name, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
+        paint_text(
+            ui.painter(),
+            name.left_center(),
+            Align2::LEFT_CENTER,
+            &g.name,
+            crate::widgets::prop_font(12.5),
+            t.text,
+            name.width(),
+        );
+        let vram = g.vram_used_bytes.zip(g.vram_total_bytes.filter(|t| *t > 0));
+        let pct = vram.map(|(u, tot)| u as f32 / tot as f32 * 100.0);
+        gauges(
+            ui,
+            1,
+            &[Gauge {
+                label: "VRAM",
+                value: ufmt::opt(vram, |(u, tot)| ufmt::cap_pair(u, tot)),
+                frac: pct.map(|p| p / 100.0),
+                color: capacity_color(
+                    pct.unwrap_or(0.0),
+                    attention::GPU_MEM_WARN,
+                    101.0,
+                    t.gpu_mem,
+                ),
+            }],
+        );
+        stats(
+            ui,
+            &[
+                ("LOAD", gpu_load_text(g, asleep), t.text),
+                (
+                    "TEMP",
+                    ufmt::opt(g.temp_c, ufmt::temp),
+                    g.temp_c
+                        .map_or(t.text, |c| capacity_color(c, GPU_WARM, GPU_HOT, t.text)),
+                ),
+                (
+                    "POWER",
                     ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
-                );
-                if g.unattributed_util_pct.is_some() || g.unattributed_vram_bytes.is_some() {
-                    let label = if virt {
-                        "Unattributed (WSL / VM)"
-                    } else {
-                        "Unattributed"
-                    };
-                    ui.label(dim(label)).on_hover_text(
-                        "Device load no verified host process owns, for example a CUDA job \
-                         inside WSL2 or a VM. It is shown here, not blamed on a host process.",
+                    t.text,
+                ),
+            ],
+        );
+        kv_line(ui, KEY_W, "Unattributed", &unattributed(std::iter::once(g)))
+            .on_hover_text(UNATTRIBUTED_TIP);
+    }
+}
+
+/// A card is warm from here and hot from there, in °C.
+const GPU_WARM: f32 = 80.0;
+const GPU_HOT: f32 = 90.0;
+/// A card this much warmer than the median of the host's cards stands out.
+const GPU_OUTLIER: f32 = 12.0;
+
+/// Which cards run warm: by the absolute thresholds, or well above what
+/// the host's other cards run at.
+fn gpu_heat(temps: &[Option<f32>]) -> Vec<Option<Severity>> {
+    let mut known: Vec<f32> = temps.iter().flatten().copied().collect();
+    known.sort_by(f32::total_cmp);
+    let median = known.get(known.len().saturating_sub(1) / 2).copied();
+    temps
+        .iter()
+        .map(|c| {
+            let c = (*c)?;
+            if c >= GPU_HOT {
+                Some(Severity::Bad)
+            } else if c >= GPU_WARM
+                || median.is_some_and(|m| known.len() > 2 && c >= m + GPU_OUTLIER)
+            {
+                Some(Severity::Warn)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Every card of a host with several, one line each, under their totals.
+fn gpu_matrix(ui: &mut Ui, d: &HostDetail) {
+    let t = tokens();
+    let asleep = gpus_asleep(d);
+    let util: f32 = d.gpus.iter().filter_map(|g| g.util_pct).sum();
+    let pairs =
+        |g: &flanager_proto::GpuStats| g.vram_used_bytes.zip(g.vram_total_bytes.filter(|t| *t > 0));
+    let (used, total) = d
+        .gpus
+        .iter()
+        .filter_map(pairs)
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let watts: Option<f32> = d
+        .gpus
+        .iter()
+        .filter_map(|g| g.power_watts)
+        .reduce(|a, b| a + b);
+    let mut totals = format!("Total util {}", ufmt::pct(util));
+    if total > 0 {
+        totals.push_str(&format!(" · VRAM {}", ufmt::cap_pair(used, total)));
+    }
+    if let Some(w) = watts {
+        totals.push_str(&format!(" · {w:.0} W"));
+    }
+    block_title(ui, &format!("GPU ×{}", d.gpus.len()), &totals, false);
+    let temps: Vec<Option<f32>> = d.gpus.iter().map(|g| g.temp_c).collect();
+    let heat = gpu_heat(&temps);
+    let cols = [
+        mcol("#", 24.0, false),
+        mcol("MODEL", 0.0, false),
+        mcol("UTIL", 56.0, true),
+        mcol("VRAM", 204.0, true),
+        mcol("TEMP", 60.0, true),
+        mcol("POWER", 64.0, true),
+    ];
+    let out = matrix(ui, &cols, d.gpus.len(), 1, 20.0, |p, i, k, cell| {
+        let g = &d.gpus[i];
+        let level = heat[i];
+        match k {
+            0 => {
+                if let Some(level) = level {
+                    p.vline(
+                        cell.left() - 1.0,
+                        cell.y_range().shrink(3.0),
+                        egui::Stroke::new(2.0_f32, severity_color(level)),
                     );
-                    ui.label(format!(
-                        "{} util, {}",
-                        ufmt::opt(g.unattributed_util_pct, ufmt::pct),
-                        ufmt::opt(g.unattributed_vram_bytes, ufmt::cap)
-                    ));
-                    ui.end_row();
                 }
-            });
+                cell_text(
+                    p,
+                    cell.shrink2(Vec2::new(3.0, 0.0)),
+                    false,
+                    &i.to_string(),
+                    t.muted,
+                );
+            }
+            1 => {
+                paint_text(
+                    p,
+                    cell.left_center() + Vec2::new(2.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    &g.name,
+                    crate::widgets::prop_font(12.5),
+                    t.text,
+                    cell.width() - 6.0,
+                );
+            }
+            2 => cell_text(p, cell, true, &gpu_load_text(g, asleep), t.text),
+            3 => {
+                let vram = pairs(g);
+                let pct = vram.map_or(0.0, |(u, tot)| u as f32 / tot as f32 * 100.0);
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(cell.left() + 8.0, cell.center().y - 2.0),
+                    Vec2::new(84.0, 4.0),
+                );
+                paint_meter(
+                    p,
+                    bar,
+                    pct / 100.0,
+                    capacity_color(pct, attention::GPU_MEM_WARN, 101.0, t.gpu_mem),
+                );
+                let text = ufmt::opt(vram, |(u, tot)| ufmt::cap_pair(u, tot));
+                let rest = cell.with_min_x(bar.right() + 4.0);
+                cell_text(p, rest, true, &text, t.text2);
+            }
+            4 => cell_text(
+                p,
+                cell,
+                true,
+                &ufmt::opt(g.temp_c, ufmt::temp),
+                level.map_or(t.text2, severity_color),
+            ),
+            _ => cell_text(
+                p,
+                cell,
+                true,
+                &ufmt::opt(g.power_watts, |w| format!("{w:.0} W")),
+                t.text2,
+            ),
         }
     });
+    if let Some(i) = out.hovered_row() {
+        let g = &d.gpus[i];
+        let note = match heat[i] {
+            Some(Severity::Bad) => "\nHot",
+            Some(_) => "\nWarmer than it should be, or than the other cards",
+            None => "",
+        };
+        out.response
+            .on_hover_text_at_pointer(format!("GPU {i}: {}{note}", g.name));
+    }
+    ui.add_space(2.0);
+    kv_line(ui, KEY_W, "Unattributed", &unattributed(d.gpus.iter()))
+        .on_hover_text(UNATTRIBUTED_TIP);
 }
 
 /// Mounts sorted fullest first; with `dedup`, one entry per filesystem.
@@ -693,11 +1122,11 @@ pub fn mounts_by_fill(d: &HostDetail, dedup: bool) -> Vec<(f32, &flanager_proto:
     v
 }
 
-/// One mount: path, free space and percentage above a meter.
+/// One mount: path, free space and percentage above a thin meter.
 pub fn mount_row(ui: &mut Ui, pct: f32, m: &flanager_proto::MountStats) {
     let t = tokens();
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
     let p = ui.painter();
     let col = capacity_color(pct, attention::MOUNT_WARN, attention::MOUNT_BAD, t.disk);
     let right = format!(
@@ -705,26 +1134,27 @@ pub fn mount_row(ui: &mut Ui, pct: f32, m: &flanager_proto::MountStats) {
         ufmt::cap(m.total_bytes.saturating_sub(m.used_bytes)),
         ufmt::pct(pct)
     );
+    let y = rect.top() + 9.0;
     let rr = paint_text(
         p,
-        rect.right_top() + Vec2::new(0.0, 4.0),
-        Align2::RIGHT_TOP,
+        egui::pos2(rect.right(), y),
+        Align2::RIGHT_CENTER,
         &right,
-        mono_font(11.5),
+        mono_font(11.0),
         if col == t.disk { t.muted } else { col },
         w * 0.55,
     );
     paint_text(
         p,
-        rect.left_top() + Vec2::new(0.0, 4.0),
-        Align2::LEFT_TOP,
+        egui::pos2(rect.left(), y),
+        Align2::LEFT_CENTER,
         &m.mount_point,
-        mono_font(12.0),
+        mono_font(11.5),
         t.text,
         (w - rr.width() - 12.0).max(20.0),
     );
     let bar = egui::Rect::from_min_size(
-        egui::pos2(rect.left(), rect.bottom() - 7.0),
+        egui::pos2(rect.left(), rect.bottom() - 6.0),
         Vec2::new(w, 3.0),
     );
     paint_meter(p, bar, pct / 100.0, col);
@@ -736,39 +1166,105 @@ pub fn mount_row(ui: &mut Ui, pct: f32, m: &flanager_proto::MountStats) {
     ));
 }
 
-fn storage_card(ui: &mut Ui, d: &HostDetail) {
-    section(ui, "Storage", |ui| {
-        if d.disks.is_empty() && d.mounts.is_empty() {
-            ui.label(dim("No storage data."));
-            return;
-        }
-        for (pct, m) in mounts_by_fill(d, false) {
-            mount_row(ui, pct, m);
-        }
-        if !d.disks.is_empty() {
-            ui.add_space(6.0);
-            egui::Grid::new("hw-disks")
-                .num_columns(4)
-                .spacing([14.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label(dim("Device"));
-                    ui.label(dim("Read/s"));
-                    ui.label(dim("Write/s"));
-                    ui.label(dim("Busy"));
-                    ui.end_row();
-                    for disk in &d.disks {
-                        ui.label(RichText::new(&disk.device).font(mono_font(12.0)));
-                        ui.label(RichText::new(ufmt::rate(disk.read_bps)).font(mono_font(12.0)));
-                        ui.label(RichText::new(ufmt::rate(disk.write_bps)).font(mono_font(12.0)));
-                        ui.label(
-                            RichText::new(ufmt::opt(disk.busy_pct, ufmt::pct))
-                                .font(mono_font(12.0)),
-                        );
-                        ui.end_row();
-                    }
-                });
-        }
+/// Mounts by how full they are and, `with_disks`, the disks under them.
+fn storage_block(ui: &mut Ui, d: &HostDetail, with_disks: bool) {
+    let mounts = mounts_by_fill(d, false);
+    let title = if with_disks { "Storage" } else { "Mounts" };
+    let count = match mounts.len() {
+        0 => String::new(),
+        1 => "1 mount".into(),
+        n => format!("{n} mounts"),
+    };
+    block_title(ui, title, &count, false);
+    if mounts.is_empty() && (d.disks.is_empty() || !with_disks) {
+        ui.label(dim("No storage data."));
+        return;
+    }
+    for (pct, m) in mounts {
+        mount_row(ui, pct, m);
+    }
+    if with_disks && !d.disks.is_empty() {
+        ui.add_space(4.0);
+        disks_matrix(ui, d, 1);
+    }
+}
+
+/// Every block device across the tab, in two tables side by side when
+/// there is room, under what they read and write together.
+fn disks_block(ui: &mut Ui, d: &HostDetail, wide: bool) {
+    let read: u64 = d.disks.iter().map(|x| x.read_bps).sum();
+    let write: u64 = d.disks.iter().map(|x| x.write_bps).sum();
+    let mut totals = format!("R {} · W {}", ufmt::rate(read), ufmt::rate(write));
+    if let Some(max) = d.disks.iter().filter_map(|x| x.temp_c).reduce(f32::max) {
+        totals.push_str(&format!(" · max {}", ufmt::temp(max)));
+    }
+    block_title(
+        ui,
+        &format!("Block devices ×{}", d.disks.len()),
+        &totals,
+        false,
+    );
+    let sides = if wide && d.disks.len() > 1 { 2 } else { 1 };
+    disks_matrix(ui, d, sides);
+}
+
+/// A disk is warm from here and hot from there, in °C.
+const DISK_WARM: f32 = 50.0;
+const DISK_HOT: f32 = 60.0;
+
+fn disks_matrix(ui: &mut Ui, d: &HostDetail, sides: usize) {
+    let t = tokens();
+    let cols = [
+        mcol("DEV", 0.0, false),
+        mcol("R/s", 62.0, true),
+        mcol("W/s", 62.0, true),
+        mcol("BUSY", 98.0, true),
+        mcol("°C", 40.0, true),
+    ];
+    let rate = |v: u64| (ufmt::rate_short(v), if v == 0 { t.faint } else { t.text2 });
+    let out = matrix(ui, &cols, d.disks.len(), sides, LINE, |p, i, k, cell| {
+        let disk = &d.disks[i];
+        let (text, color) = match k {
+            0 => (disk.device.clone(), t.text),
+            1 => rate(disk.read_bps),
+            2 => rate(disk.write_bps),
+            3 => {
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(cell.left() + 8.0, cell.center().y - 1.5),
+                    Vec2::new(46.0, 3.0),
+                );
+                let busy = disk.busy_pct.unwrap_or(0.0);
+                paint_meter(p, bar, busy / 100.0, load_shade(t.disk, busy));
+                (ufmt::opt(disk.busy_pct, ufmt::pct), t.text2)
+            }
+            _ => (
+                ufmt::opt(disk.temp_c, |c| format!("{c:.0}")),
+                disk.temp_c
+                    .map_or(t.text2, |c| capacity_color(c, DISK_WARM, DISK_HOT, t.text2)),
+            ),
+        };
+        cell_text(p, cell, cols[k].right, &text, color);
     });
+    if let Some(i) = out.hovered_row() {
+        let disk = &d.disks[i];
+        let iops = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.0}"));
+        out.response.on_hover_text_at_pointer(format!(
+            "{}\nRead {} · {} IOPS\nWrite {} · {} IOPS",
+            disk.device,
+            ufmt::rate(disk.read_bps),
+            iops(disk.read_iops),
+            ufmt::rate(disk.write_bps),
+            iops(disk.write_iops),
+        ));
+    }
+}
+
+fn sensors_block(ui: &mut Ui, d: &HostDetail) {
+    block_title(ui, "Sensors", &format!("{}", d.sensors.len()), false);
+    let key = (ui.available_width() - 64.0).max(KEY_W);
+    for sensor in &d.sensors {
+        kv_line(ui, key, &sensor.label, &ufmt::temp(sensor.temp_c));
+    }
 }
 
 /// Blur a representative address once. Even a screenshot sharpened after the
@@ -847,7 +1343,13 @@ fn hidden_address(ui: &mut Ui, width: f32) -> bool {
 
 fn network_card(ui: &mut Ui, d: &HostDetail, addresses: &mut Addresses) {
     let t = tokens();
-    section(ui, "Network", |ui| {
+    let up = d.networks.iter().filter(|n| n.link_up).count();
+    let links = match d.networks.len() {
+        0 => String::new(),
+        n => format!("{up} of {n} up"),
+    };
+    block_title(ui, "Network", &links, false);
+    ui.scope(|ui| {
         if d.networks.is_empty() {
             ui.label(dim("No interfaces reported."));
             return;
@@ -864,7 +1366,7 @@ fn network_card(ui: &mut Ui, d: &HostDetail, addresses: &mut Addresses) {
         let rate_w = (width * 0.19).clamp(64.0, 110.0);
         let gap = (width * 0.03).clamp(6.0, 18.0);
         let name_w = (width - addr_w - 2.0 * rate_w - 3.0 * gap).max(36.0);
-        ui.spacing_mut().item_spacing = Vec2::new(gap, 6.0);
+        ui.spacing_mut().item_spacing = Vec2::new(gap, 2.0);
         ui.spacing_mut().interact_size.y = 20.0;
         ui.horizontal(|ui| {
             network_label(ui, name_w, dim("Interface"));
@@ -1114,7 +1616,7 @@ mod tests {
             .collect();
         assert_eq!(masks.len(), 2);
         let pos = masks[0];
-        assert_eq!(masks[1].y - pos.y, 26.0);
+        assert_eq!(masks[1].y - pos.y, 22.0);
         for pressed in [true, false] {
             frame(
                 &mut reveals,

@@ -1,12 +1,14 @@
-//! AMD's live readings are separate from logical processor utilization.
-//! Keep physical core detail and identification out of the default grid.
-use super::hw_grid;
+//! AMD's live readings are separate from logical processor utilization:
+//! what the package draws against its limits, then one line per physical
+//! core. Linux hosts show what their kernel's sensors report the same way.
+use super::KEY_W;
 use crate::{
     theme::tokens,
     ufmt,
-    widgets::{dim, kv, mono_font},
+    views::capacity_color,
+    widgets::{Gauge, LINE, block_title, cell_text, dim, gauges, kv_line, matrix, mcol, stats},
 };
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use flanager_proto::{PawnIoStats, Reading, RyzenStats};
 
 fn limit_text(value: Option<f32>, limit: Option<f32>, unit: &str) -> Option<String> {
@@ -17,235 +19,321 @@ fn limit_text(value: Option<f32>, limit: Option<f32>, unit: &str) -> Option<Stri
     })
 }
 
+/// A reading against its limit; the bar turns as the limit comes near.
+fn limited<'a>(label: &'a str, reading: &Reading, unit: &str) -> Gauge<'a> {
+    let t = tokens();
+    let frac = reading
+        .value
+        .zip(reading.limit.filter(|l| *l > 0.0))
+        .map(|(v, l)| v / l);
+    Gauge {
+        label,
+        value: limit_text(reading.value, reading.limit, unit).unwrap_or(ufmt::MISSING.into()),
+        frac,
+        color: capacity_color(frac.unwrap_or(0.0) * 100.0, 90.0, 99.0, t.cpu),
+    }
+}
+
+/// The columns of a table of cores that fit `width`, and how many such
+/// tables fit side by side: two at most.
+fn sides(width: f32, cols: &[crate::widgets::MatrixCol]) -> usize {
+    let need: f32 = cols.iter().map(|c| c.width).sum();
+    if width >= 2.0 * need + 16.0 { 2 } else { 1 }
+}
+
 pub(super) fn cpu(
     ui: &mut Ui,
-    stats: &RyzenStats,
+    stats_: &RyzenStats,
     pawnio: Option<&PawnIoStats>,
     service: bool,
     height: &mut f32,
 ) {
+    let t = tokens();
     ui.add_space(6.0);
-    ui.separator();
     let source = if pawnio.is_some() {
-        "AMD Ryzen \u{b7} PawnIO"
+        "Ryzen \u{b7} PawnIO"
     } else {
-        "AMD Ryzen"
+        "Ryzen"
     };
-    heading(ui, source, service);
-    if stats.live_supported {
+    block_title(
+        ui,
+        source,
+        if service { "Local service" } else { "" },
+        false,
+    );
+    if stats_.live_supported {
         super::live_section(ui, height, |ui| {
-            hw_grid(ui, "ryzen-live", |ui| {
-                if let Some(extra) = pawnio {
-                    if stats.ppt_watts.value.is_none()
-                        && let Some(w) = extra.package_watts
-                    {
-                        kv(ui, "Package power", format!("{w:.1} W"));
-                    }
-                    if let Some(v) = extra.core_voltage {
-                        kv(ui, "Core voltage (SVI2)", format!("{v:.3} V"));
-                    }
-                }
-                if let Some(peak) = stats.peak_mhz {
-                    kv(ui, "Peak effective clock", format!("{peak:.0} MHz"));
-                }
-                if let Some(fabric) = stats.fabric_mhz {
-                    kv(ui, "Fabric clock", format!("{fabric:.0} MHz"));
-                }
-                for (name, Reading { value, limit }, unit) in [
-                    ("Package power (PPT)", &stats.ppt_watts, "W"),
-                    ("Sustained current (TDC)", &stats.tdc_amps, "A"),
-                    ("Peak current (EDC)", &stats.edc_amps, "A"),
-                ] {
-                    if let Some(text) = limit_text(*value, *limit, unit) {
-                        kv(ui, name, text);
-                    }
-                }
-                for (name, v) in [
-                    ("Avg. core voltage", stats.average_voltage),
-                    ("Peak core voltage", stats.peak_voltage),
-                    ("SoC voltage", stats.soc_voltage),
-                ] {
-                    if let Some(v) = v {
-                        kv(ui, name, format!("{v:.3} V"));
-                    }
-                }
-                for (name, v) in [
-                    ("Core power", stats.core_watts),
-                    ("SoC power", stats.soc_watts),
-                ] {
-                    if let Some(v) = v {
-                        kv(ui, name, format!("{v:.1} W"));
-                    }
-                }
-            })
-        });
-        if !stats.cores.is_empty() {
-            ui.collapsing("Physical cores", |ui| {
-                let cores = &stats.cores;
-                let show_power = pawnio.is_some_and(|p| p.core_watts.iter().any(Option::is_some));
-                let visible = [
-                    true,
-                    cores.iter().any(|c| c.current_mhz.is_some()),
-                    cores.iter().any(|c| c.effective_mhz.is_some()),
-                    cores.iter().any(|c| c.active_pct.is_some()),
-                    cores.iter().any(|c| c.temperature_c.is_some()),
-                    show_power,
-                ];
-                if visible[2] || visible[3] {
-                    ui.label(dim("Clocks in MHz. Active shows time in C0."));
-                }
-                egui::Grid::new(("ryzen-cores", visible))
-                    .min_col_width(18.0)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        let clock = if visible[2] || visible[3] {
-                            "Clock"
+            // Firmware's own figure where it has one, else the energy
+            // counters, which know no limit.
+            let package = pawnio.and_then(|p| p.package_watts);
+            let power = match (stats_.ppt_watts.value, package) {
+                (None, Some(w)) => Gauge {
+                    label: "Package power",
+                    value: format!("{w:.1} W"),
+                    frac: None,
+                    color: t.cpu,
+                },
+                _ => limited("PPT", &stats_.ppt_watts, "W"),
+            };
+            let currents: Vec<String> = [&stats_.tdc_amps, &stats_.edc_amps]
+                .into_iter()
+                .map(|r| match (r.value, r.limit) {
+                    (Some(v), Some(l)) => format!("{v:.0}/{l:.0}"),
+                    (Some(v), None) => format!("{v:.0}"),
+                    _ => ufmt::MISSING.into(),
+                })
+                .collect();
+            let current = |r: &Reading| {
+                r.value
+                    .zip(r.limit.filter(|l| *l > 0.0))
+                    .map(|(v, l)| v / l)
+            };
+            let busiest = current(&stats_.tdc_amps)
+                .into_iter()
+                .chain(current(&stats_.edc_amps))
+                .reduce(f32::max);
+            let any_current = stats_.tdc_amps.value.or(stats_.edc_amps.value).is_some();
+            // The voltage now where the driver has it, else the average.
+            let volts = pawnio
+                .and_then(|p| p.core_voltage)
+                .or(stats_.average_voltage)
+                .map(|v| format!("{v:.3} V"));
+            let fabric = stats_.fabric_mhz.map(|f| format!("{f:.0} MHz"));
+            let rail: Vec<String> = volts.into_iter().chain(fabric).collect();
+            let thermal = Reading {
+                value: stats_.temperature_c,
+                limit: stats_.thermal_limit_c,
+            };
+            let cols = if ui.available_width() >= 380.0 { 2 } else { 1 };
+            gauges(
+                ui,
+                cols,
+                &[
+                    limited("Tctl / limit", &thermal, "°C"),
+                    power,
+                    Gauge {
+                        label: "TDC / EDC",
+                        value: if any_current {
+                            format!("{} A", currents.join(" · "))
                         } else {
-                            "Clock (MHz)"
-                        };
-                        for (label, show) in ["Core", clock, "Effective", "Active", "Temp", "Watts"]
-                            .into_iter()
-                            .zip(visible)
-                        {
-                            if show {
-                                ui.label(dim(label));
-                            }
-                        }
-                        ui.end_row();
-                        for (i, c) in cores.iter().enumerate() {
-                            let watts = pawnio.and_then(|p| p.core_watts.get(i).copied().flatten());
-                            let mhz = |v: f32| format!("{v:.0}");
-                            for (text, show) in [
-                                i.to_string(),
-                                ufmt::opt(c.current_mhz, mhz),
-                                ufmt::opt(c.effective_mhz, mhz),
-                                ufmt::opt(c.active_pct, ufmt::pct),
-                                ufmt::opt(c.temperature_c, ufmt::temp),
-                                ufmt::opt(watts, |w| format!("{w:.2}")),
-                            ]
-                            .into_iter()
-                            .zip(visible)
-                            {
-                                if show {
-                                    ui.label(RichText::new(text).font(mono_font(12.0)));
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
+                            ufmt::MISSING.into()
+                        },
+                        frac: busiest,
+                        color: capacity_color(busiest.unwrap_or(0.0) * 100.0, 90.0, 99.0, t.cpu),
+                    },
+                    Gauge {
+                        label: "Vcore / FCLK",
+                        value: if rail.is_empty() {
+                            ufmt::MISSING.into()
+                        } else {
+                            rail.join(" · ")
+                        },
+                        frac: None,
+                        color: t.cpu,
+                    },
+                ],
+            );
+            let mhz = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.0} MHz"));
+            let watts = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.1} W"));
+            let volt = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.3} V"));
+            stats(
+                ui,
+                &[
+                    ("PEAK CLOCK", mhz(stats_.peak_mhz), t.text),
+                    ("CORE POWER", watts(stats_.core_watts), t.text),
+                    ("SOC POWER", watts(stats_.soc_watts), t.text),
+                ],
+            );
+            stats(
+                ui,
+                &[
+                    ("PEAK VID", volt(stats_.peak_voltage), t.text),
+                    ("AVG VID", volt(stats_.average_voltage), t.text),
+                    ("SOC", volt(stats_.soc_voltage), t.text),
+                ],
+            );
+        });
+        if !stats_.cores.is_empty() {
+            let cores = &stats_.cores;
+            let power = pawnio.is_some_and(|p| p.core_watts.iter().any(Option::is_some));
+            // A reading no core has gets no column; one that some cores
+            // lack shows a dash for them.
+            let all = [
+                (mcol("CORE", 40.0, false), true),
+                (
+                    mcol("CLOCK", 50.0, true),
+                    cores.iter().any(|c| c.current_mhz.is_some()),
+                ),
+                (
+                    mcol("EFF", 50.0, true),
+                    cores.iter().any(|c| c.effective_mhz.is_some()),
+                ),
+                (
+                    mcol("C0", 46.0, true),
+                    cores.iter().any(|c| c.active_pct.is_some()),
+                ),
+                (
+                    mcol("°C", 40.0, true),
+                    cores.iter().any(|c| c.temperature_c.is_some()),
+                ),
+                (mcol("W", 48.0, true), power),
+            ];
+            let (cols, kinds): (Vec<_>, Vec<usize>) = all
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, on))| *on)
+                .map(|(i, (col, _))| (col, i))
+                .unzip();
+            block_title(
+                ui,
+                "Physical cores",
+                "clocks in MHz · C0 time active",
+                false,
+            );
+            let n = sides(ui.available_width(), &cols);
+            matrix(ui, &cols, cores.len(), n, LINE, |p, i, k, cell| {
+                let c = &cores[i];
+                let mhz = |v: f32| format!("{v:.0}");
+                let (text, color) = match kinds[k] {
+                    0 => (i.to_string(), t.muted),
+                    1 => (ufmt::opt(c.current_mhz, mhz), t.text2),
+                    2 => (ufmt::opt(c.effective_mhz, mhz), t.text),
+                    3 => (ufmt::opt(c.active_pct, ufmt::pct), t.text2),
+                    4 => (ufmt::opt(c.temperature_c, |v| format!("{v:.0}")), t.text2),
+                    _ => (
+                        ufmt::opt(
+                            pawnio.and_then(|p| p.core_watts.get(i).copied().flatten()),
+                            |w| format!("{w:.2}"),
+                        ),
+                        t.text2,
+                    ),
+                };
+                cell_text(p, cell, cols[k].right, &text, color);
             });
         }
     } else {
-        ui.label(dim(
-            "This CPU reports hardware details only. Live Ryzen readings are unavailable.",
-        ));
+        ui.add(
+            egui::Label::new(dim(
+                "This CPU reports hardware details only. Live Ryzen readings are unavailable.",
+            ))
+            .wrap(),
+        );
     }
-    let info = &stats.info;
-    egui::CollapsingHeader::new("Platform and cache")
-        .default_open(!stats.live_supported)
-        .id_salt(("ryzen-platform", stats.live_supported))
-        .show(ui, |ui| {
-            hw_grid(ui, "ryzen-info", |ui| {
-                if !info.socket.is_empty() {
-                    kv(ui, "Package", info.socket.as_str());
-                }
-                if !info.chipset.is_empty() {
-                    kv(ui, "Chipset", info.chipset.as_str());
-                }
-                if let (Some(f), Some(m), Some(s)) = (info.family, info.model, info.stepping) {
-                    kv(ui, "Family / model / step", format!("{f} / {m} / {s}"));
-                }
-                for (name, size) in ["L1 data per core", "L1 code per core", "L2 per core", "L3"]
-                    .into_iter()
-                    .zip(info.cache_kib)
-                {
-                    if let Some(kib) = size {
-                        kv(ui, name, ufmt::cap(u64::from(kib) * 1024));
-                    }
-                }
-            });
-        });
-}
-
-fn heading(ui: &mut Ui, source: &str, service: bool) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(source).color(tokens().text));
-        if service {
-            ui.label(dim("Local service"));
-        }
-    });
+    let info = &stats_.info;
+    if !info.socket.is_empty() {
+        kv_line(ui, KEY_W, "Package", &info.socket);
+    }
+    if !info.chipset.is_empty() {
+        kv_line(ui, KEY_W, "Chipset", &info.chipset);
+    }
+    if let (Some(f), Some(m), Some(s)) = (info.family, info.model, info.stepping) {
+        kv_line(
+            ui,
+            KEY_W,
+            "Family / model / step",
+            &format!("{f} / {m} / {s}"),
+        );
+    }
+    let cache: Vec<String> = ["L1d", "L1i", "L2", "L3"]
+        .into_iter()
+        .zip(info.cache_kib)
+        .filter_map(|(name, kib)| {
+            Some(format!(
+                "{name} {}",
+                ufmt::cap_short(u64::from(kib?) * 1024)
+            ))
+        })
+        .collect();
+    if !cache.is_empty() {
+        kv_line(ui, KEY_W, "Cache", &cache.join(" · "))
+            .on_hover_text("L1 and L2 for each core, L3 shared");
+    }
 }
 
 pub(super) fn linux(
     ui: &mut Ui,
-    stats: &flanager_proto::LinuxCpu,
+    stats_: &flanager_proto::LinuxCpu,
     service: bool,
     height: &mut f32,
 ) {
+    let t = tokens();
     ui.add_space(6.0);
-    ui.separator();
-    heading(ui, "Linux CPU sensors", service);
+    block_title(
+        ui,
+        "Linux CPU sensors",
+        if service { "Local service" } else { "" },
+        false,
+    );
     super::live_section(ui, height, |ui| {
-        hw_grid(ui, "linux-cpu-live", |ui| {
-            for (name, value) in [
-                ("Package power", stats.package_watts),
-                ("Core power", stats.core_watts),
-                ("SoC power", stats.soc_watts),
-            ] {
-                if let Some(w) = value {
-                    kv(ui, name, format!("{w:.1} W"));
-                }
-            }
-            for (name, value) in [
-                ("Core voltage (SVI2)", stats.core_voltage),
-                ("SoC voltage", stats.soc_voltage),
-            ] {
-                if let Some(v) = value {
-                    kv(ui, name, format!("{v:.3} V"));
-                }
-            }
-        })
+        let watts = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.1} W"));
+        let volt = |v: Option<f32>| ufmt::opt(v, |v| format!("{v:.3} V"));
+        stats(
+            ui,
+            &[
+                ("PACKAGE", watts(stats_.package_watts), t.text),
+                ("CORE", watts(stats_.core_watts), t.text),
+                ("SOC", watts(stats_.soc_watts), t.text),
+                ("VCORE", volt(stats_.core_voltage), t.text),
+                ("VSOC", volt(stats_.soc_voltage), t.text),
+            ],
+        );
     });
-    if stats.cores.is_empty() {
+    if stats_.cores.is_empty() {
         return;
     }
-    let clocks = stats.cores.iter().any(|c| c.current_mhz.is_some());
-    let temps = stats.cores.iter().any(|c| c.temperature_c.is_some());
-    let multiple = stats
-        .cores
-        .iter()
-        .any(|c| c.package != stats.cores[0].package);
-    ui.collapsing("Physical cores",|ui|{
-        egui::Grid::new("linux-cores").show(ui,|ui|{
-            ui.label(dim("Core"));
-            if clocks {ui.label(dim("Clock (MHz)")).on_hover_text("CPUFreq scaling clock for one thread of each physical core. May reflect the requested frequency.");}
-            if temps {ui.label(dim("Temp"));}
-            ui.end_row();
-            for c in &stats.cores {
-                let key=if multiple {format!("{} / {}",c.package,c.core)} else {c.core.to_string()};
-                ui.label(RichText::new(key).font(mono_font(12.0)));
-                if clocks {ui.label(RichText::new(ufmt::opt(c.current_mhz,|v|format!("{v:.0}"))).font(mono_font(12.0)));}
-                if temps {ui.label(RichText::new(ufmt::opt(c.temperature_c,ufmt::temp)).font(mono_font(12.0)));}
-                ui.end_row();
-            }
-        });
+    let cores = &stats_.cores;
+    let multiple = cores.iter().any(|c| c.package != cores[0].package);
+    let all = [
+        (mcol("CORE", 56.0, false), true),
+        (
+            mcol("CLOCK", 56.0, true),
+            cores.iter().any(|c| c.current_mhz.is_some()),
+        ),
+        (
+            mcol("°C", 44.0, true),
+            cores.iter().any(|c| c.temperature_c.is_some()),
+        ),
+    ];
+    let (cols, kinds): (Vec<_>, Vec<usize>) = all
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, on))| *on)
+        .map(|(i, (col, _))| (col, i))
+        .unzip();
+    block_title(ui, "Physical cores", "clocks in MHz", false).on_hover_text(
+        "CPUFreq scaling clock for one thread of each physical core. May reflect the \
+         requested frequency.",
+    );
+    let n = sides(ui.available_width(), &cols);
+    matrix(ui, &cols, cores.len(), n, LINE, |p, i, k, cell| {
+        let c = &cores[i];
+        let (text, color) = match kinds[k] {
+            0 if multiple => (format!("{} / {}", c.package, c.core), t.muted),
+            0 => (c.core.to_string(), t.muted),
+            1 => (ufmt::opt(c.current_mhz, |v| format!("{v:.0}")), t.text),
+            _ => (ufmt::opt(c.temperature_c, |v| format!("{v:.0}")), t.text2),
+        };
+        cell_text(p, cell, cols[k].right, &text, color);
     });
 }
 
+/// Speed, timings and voltage of the memory, where the platform tells.
 pub(super) fn memory(ui: &mut Ui, stats: &RyzenStats) {
     let info = &stats.info;
     if let Some(mhz) = info.memory_mhz {
-        kv(ui, "Memory clock", format!("{mhz} MHz"));
+        kv_line(ui, KEY_W, "Speed", &format!("{mhz} MHz"));
     }
     if let Some([cl, rcd, rp, ras]) = info.timings {
-        kv(
-            ui,
-            "CL / tRCDRD / tRP / tRAS",
-            format!("{cl}-{rcd}-{rp}-{ras}"),
-        );
+        kv_line(ui, KEY_W, "Timings", &format!("{cl}-{rcd}-{rp}-{ras}"))
+            .on_hover_text("CL - tRCDRD - tRP - tRAS");
     }
     if let Some(mv) = info.memory_mv {
-        kv(ui, "DRAM VDDIO", format!("{:.3} V", f32::from(mv) / 1000.0));
+        kv_line(
+            ui,
+            KEY_W,
+            "DRAM VDDIO",
+            &format!("{:.3} V", f32::from(mv) / 1000.0),
+        );
     }
 }
 
@@ -339,7 +427,7 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             ui.set_width(320.0);
                             cpu(ui, data, extra, true, &mut 0.);
-                            hw_grid(ui, "test-ram", |ui| memory(ui, data));
+                            memory(ui, data);
                         });
                     },
                 )

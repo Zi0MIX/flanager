@@ -656,6 +656,8 @@ pub(crate) mod tests {
             error: None,
             ram_level: None,
             gpu_mem_level: None,
+            cores: None,
+            gpu_asleep: false,
         }
     }
 
