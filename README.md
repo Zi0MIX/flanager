@@ -1,11 +1,11 @@
 # flanager
 
-A native, single-window task manager for a small fleet of Windows and Linux
+A native, single-window resource manager for a small fleet of Windows and Linux
 machines.
 
 ## What flanager is
 
-- **Live fleet overview and per-host detail** in one native desktop window:
+- **Live fleet overview and per-host detail** in one native desktop window, such as:
   CPU, memory, GPU, GPU memory, disks, mounts, network, Docker containers, and
   processes.
 - **Context-aware process inspection**: tags processes as `host`,
@@ -57,7 +57,7 @@ installer (MSI, deb, rpm), which is what updates need, and as a plain binary.
 
 ## Installation and setup
 
-Read [INSTALL.md](INSTALL.md)—or hand it directly to your AI agent—for
+Read [INSTALL.md](INSTALL.md) or hand it directly to your AI agent for
 step-by-step instructions covering PKI generation, Linux and Windows service
 installation, multi-user desktops, WSL2/VM guests, optional CPU sensors,
 updates, and verification.
