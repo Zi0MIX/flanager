@@ -95,6 +95,25 @@ jobs:
           # Most tests wait for a timer or a connection, not for the processor.
           RUST_TEST_THREADS: 8
 
+  # The packages carry the licenses of everything built into the programs.
+  notices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup default stable
+      - name: Check that THIRD-PARTY-LICENSES.txt is current
+        env:
+          CARGO_ABOUT: https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          CARGO_ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+        run: |
+          curl -fsSL "$CARGO_ABOUT" -o "$RUNNER_TEMP/cargo-about.tar.gz"
+          echo "$CARGO_ABOUT_SHA256  $RUNNER_TEMP/cargo-about.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/cargo-about"
+          tar -xzf "$RUNNER_TEMP/cargo-about.tar.gz" -C "$RUNNER_TEMP/cargo-about" --strip-components=1
+          PATH="$RUNNER_TEMP/cargo-about:$PATH" sh packaging/licenses/generate.sh
+          git diff --exit-code -- packaging/licenses/THIRD-PARTY-LICENSES.txt
+
   windows:
     needs: version
     strategy:
@@ -220,7 +239,7 @@ jobs:
 
   # The only job that sees the signing key. It cannot change the repository.
   sign:
-    needs: [version, minimum-rust, lint, test, windows, linux]
+    needs: [version, minimum-rust, lint, test, notices, windows, linux]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -237,6 +256,8 @@ jobs:
           rustup default stable
           cargo build --locked -p flanager-update --features release-tool --bin flanager-release
           target/debug/flanager-release manifest --dir dist --version "$VERSION"
+          # For the plain binaries; the packages contain it.
+          cp packaging/licenses/THIRD-PARTY-LICENSES.txt dist/
       - name: Sign
         env:
           RELEASE_KEY: ${{ secrets.FLANAGER_RELEASE_KEY }}

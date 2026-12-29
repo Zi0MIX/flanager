@@ -4,6 +4,7 @@ description = "flanager native desktop UI (egui/wgpu) and connection manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 

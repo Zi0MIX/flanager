@@ -40,8 +40,9 @@ Other key files:
 - `.github/workflows/release.yml` — authoritative CI checks and release build
   steps.
 - `packaging/` — WiX sources for the MSIs, nfpm configuration for deb and rpm,
-  and `smoke.sh`/`smoke.ps1`, which CI uses to install, probe and remove the
-  agent. They follow INSTALL.md sections 3 and 4; change both together.
+  the notices of third-party code (`licenses/`), and `smoke.sh`/`smoke.ps1`,
+  which CI uses to install, probe and remove the agent. They follow INSTALL.md
+  sections 3 and 4; change both together.
 - `examples/` — shipped config and systemd templates (validated by unit tests).
 
 ## Build, lint, and test
@@ -67,6 +68,14 @@ Linux release builds target glibc 2.28 with `cargo-zigbuild`:
 ```sh
 cargo zigbuild --release --locked -p flanager-cli --target x86_64-unknown-linux-gnu.2.28
 cargo zigbuild --release --locked -p flanager-cli --no-default-features --target x86_64-unknown-linux-gnu.2.28
+```
+
+After changing dependencies, write the notices of third-party code again (needs
+cargo-about 0.9.3). CI fails when they are out of date, or when a dependency has
+a license that `packaging/licenses/about.toml` does not accept:
+
+```sh
+sh packaging/licenses/generate.sh
 ```
 
 Constraints:

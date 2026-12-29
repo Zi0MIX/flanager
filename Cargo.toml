@@ -8,6 +8,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Zi0MIX/flanager"
 rust-version = "1.90"
+publish = false
 
 [workspace.dependencies]
 tempfile = { version = "3", default-features = false }
