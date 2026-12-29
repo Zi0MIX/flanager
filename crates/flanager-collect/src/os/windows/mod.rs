@@ -277,7 +277,15 @@ impl OsProvider {
                     vram_total_bytes: c.vram_total,
                     temp_c: c.temp_c,
                     power_watts: c.power_watts,
-                    extra: c.extra,
+                    extra: GpuExtra {
+                        // NVML's, for a card Windows does not list.
+                        engines: if c.engines.is_empty() {
+                            c.extra.engines
+                        } else {
+                            c.engines
+                        },
+                        ..c.extra
+                    },
                     unattributed_util_pct: unattributed_util(
                         c.util_pct.filter(|_| live),
                         Some(host_util_on(c.luid)),

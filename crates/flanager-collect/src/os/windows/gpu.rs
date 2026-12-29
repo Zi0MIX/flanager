@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 
+use flanager_proto::{GpuEngine, GpuEngines};
+
 use super::pdh::{self, Counter, Query};
 
 /// Vendor and device ID of the Microsoft Basic Render Driver, which Windows
@@ -272,6 +274,8 @@ pub type ProcUtil = HashMap<u32, Vec<(u64, f32)>>;
 pub struct PdhGpuSample {
     /// luid -> device utilization (all processes, Task Manager style).
     pub device_util: HashMap<u64, f32>,
+    /// luid -> the same for each kind of engine.
+    pub device_engines: HashMap<u64, GpuEngines>,
     pub proc_util: ProcUtil,
     /// pid -> [(luid, GPU memory bytes)]; empty when the counter is missing.
     pub proc_vram: HashMap<u32, Vec<(u64, u64)>>,
@@ -279,6 +283,10 @@ pub struct PdhGpuSample {
     pub adapter_vram: HashMap<u64, u64>,
     pub has_proc_vram: bool,
 }
+
+/// NVML and Windows measure over different moments. Load that NVML sees
+/// this far above Windows' is taken for work Windows does not count.
+const CUDA_MARGIN: f32 = 10.0;
 
 impl PdhGpuSample {
     /// Add what NVML knows about the load of an adapter. Windows does not
@@ -292,6 +300,11 @@ impl PdhGpuSample {
     ) {
         if let Some(new) = device {
             let util = self.device_util.entry(luid).or_default();
+            if new > *util + CUDA_MARGIN {
+                // What Windows did not count is compute.
+                let engines = self.device_engines.entry(luid).or_default();
+                engines.add(GpuEngine::Compute, new);
+            }
             *util = util.max(new);
         }
         for (pid, new) in procs {
@@ -304,11 +317,36 @@ impl PdhGpuSample {
     }
 }
 
+/// Which kind of engine Windows means by an engine type, as in
+/// `engtype_VideoDecode`. Drivers name some of their own, and number those
+/// they have several of (`Compute_1`); what says nothing about the work
+/// done, like `Security` or `Overlay`, is no kind.
+fn engine_kind(engtype: &str) -> Option<GpuEngine> {
+    let name = engtype.to_ascii_lowercase();
+    let has = |part: &str| name.contains(part);
+    Some(if has("decode") {
+        GpuEngine::Decode
+    } else if has("encode") {
+        GpuEngine::Encode
+    } else if has("videoprocessing") || has("video processing") {
+        GpuEngine::Processing
+    } else if has("3d") || has("graphics") {
+        GpuEngine::Render
+    } else if has("compute") || has("cuda") {
+        GpuEngine::Compute
+    } else if has("copy") {
+        GpuEngine::Copy
+    } else {
+        return None;
+    })
+}
+
 /// Fold `(pid, luid, engine type, utilization)` engine readings into
-/// per-process and per-device utilization (Task Manager style).
+/// per-process and per-device utilization (Task Manager style), and the
+/// latter for each kind of engine.
 pub fn aggregate_engines<'a>(
     readings: impl IntoIterator<Item = (u32, u64, &'a str, f64)>,
-) -> (ProcUtil, HashMap<u64, f32>) {
+) -> (ProcUtil, HashMap<u64, f32>, HashMap<u64, GpuEngines>) {
     let mut per_proc: HashMap<(u32, u64, &'a str), f64> = HashMap::new();
     let mut per_dev: HashMap<(u64, &'a str), f64> = HashMap::new();
     for (pid, luid, eng, v) in readings {
@@ -329,11 +367,16 @@ pub fn aggregate_engines<'a>(
             .push((luid, v.min(100.0) as f32));
     }
     let mut dev: HashMap<u64, f32> = HashMap::new();
-    for ((luid, _), v) in per_dev {
+    let mut engines: HashMap<u64, GpuEngines> = HashMap::new();
+    for ((luid, eng), v) in per_dev {
+        let v = v.min(100.0) as f32;
         let e = dev.entry(luid).or_default();
-        *e = e.max(v.min(100.0) as f32);
+        *e = e.max(v);
+        if let Some(kind) = engine_kind(eng) {
+            engines.entry(luid).or_default().add(kind, v);
+        }
     }
-    (procs, dev)
+    (procs, dev, engines)
 }
 
 /// A long-lived PDH query over the WDDM GPU counters.
@@ -413,7 +456,7 @@ impl PdhGpu {
                 names.push((pid, luid, eng.to_string(), v));
             }
         });
-        let (proc_util, device_util) =
+        let (proc_util, device_util, device_engines) =
             aggregate_engines(names.iter().map(|(p, l, e, v)| (*p, *l, e.as_str(), *v)));
 
         let mut proc_vram: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
@@ -451,6 +494,7 @@ impl PdhGpu {
         }
         self.cached = PdhGpuSample {
             device_util,
+            device_engines,
             proc_util,
             proc_vram,
             adapter_vram,
@@ -522,7 +566,7 @@ mod tests {
 
     #[test]
     fn aggregation_is_task_manager_style() {
-        let (procs, dev) = aggregate_engines([
+        let (procs, dev, engines) = aggregate_engines([
             // Process 1: two copy engines (summed) and a 3D engine.
             (1, 7, "Copy", 20.0),
             (1, 7, "Copy", 25.0),
@@ -540,6 +584,33 @@ mod tests {
         // Device 7: 3D = 70, Copy = 45 -> 70.
         assert_eq!(dev[&7], 70.0);
         assert_eq!(dev[&9], 10.0);
+        let of = |luid: u64| engines[&luid];
+        assert_eq!((of(7).render, of(7).copy), (Some(70.0), Some(45.0)));
+        assert_eq!((of(7).decode, of(9).decode), (None, Some(10.0)));
+    }
+
+    #[test]
+    fn engine_types_are_sorted_into_kinds() {
+        for (engtype, kind) in [
+            ("3D", Some(GpuEngine::Render)),
+            ("High Priority 3D", Some(GpuEngine::Render)),
+            ("Graphics_1", Some(GpuEngine::Render)),
+            ("Compute_0", Some(GpuEngine::Compute)),
+            ("Cuda", Some(GpuEngine::Compute)),
+            ("Copy", Some(GpuEngine::Copy)),
+            ("VideoDecode", Some(GpuEngine::Decode)),
+            ("VideoEncode", Some(GpuEngine::Encode)),
+            ("VideoProcessing", Some(GpuEngine::Processing)),
+            ("Security", None),
+            ("Overlay", None),
+            ("", None),
+        ] {
+            assert_eq!(engine_kind(engtype), kind, "{engtype}");
+        }
+        // Two engines of one kind count as busy as the busier one.
+        let (_, _, engines) =
+            aggregate_engines([(1, 1, "Compute_0", 20.0), (1, 1, "Compute_1", 60.0)]);
+        assert_eq!(engines[&1].compute, Some(60.0));
     }
 
     #[test]
@@ -598,7 +669,7 @@ mod tests {
 
     #[test]
     fn aggregation_caps_at_100() {
-        let (procs, dev) = aggregate_engines([(1, 1, "3D", 80.0), (2, 1, "3D", 70.0)]);
+        let (procs, dev, _) = aggregate_engines([(1, 1, "3D", 80.0), (2, 1, "3D", 70.0)]);
         assert_eq!(dev[&1], 100.0);
         assert_eq!(procs[&1], vec![(1, 80.0)]);
     }

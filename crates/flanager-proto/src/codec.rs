@@ -531,6 +531,11 @@ mod tests {
             core_mhz: Some(2100.0),
             mem_mhz: Some(7000.0),
             power_limit_watts: Some(170.0),
+            engines: GpuEngines {
+                render: Some(5.0),
+                encode: Some(90.0),
+                ..Default::default()
+            },
         };
         let mut legacy = sample_detail(0);
         legacy.gpus = vec![card(GpuExtra::default()); 2];
@@ -576,6 +581,12 @@ mod tests {
             core_mhz: Some(-1.0),
             mem_mhz: Some(f32::INFINITY),
             power_limit_watts: Some(150.0),
+            engines: GpuEngines {
+                render: Some(f32::NAN),
+                decode: Some(101.0),
+                encode: Some(12.0),
+                ..Default::default()
+            },
         };
         // More cards than the detail has.
         bytes.extend(postcard::to_stdvec(&vec![nonsense; 3]).unwrap());
@@ -588,6 +599,10 @@ mod tests {
             d.gpus[0].extra,
             GpuExtra {
                 power_limit_watts: Some(150.0),
+                engines: GpuEngines {
+                    encode: Some(12.0),
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         );

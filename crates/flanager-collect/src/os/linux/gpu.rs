@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use flanager_proto::types::{GpuExtra, GpuStats, ProcessRow};
+use flanager_proto::types::{GpuEngine, GpuEngines, GpuExtra, GpuStats, ProcessRow};
 
 use super::power::{RuntimePm, poll_allowed};
 use super::{read_trim, read_u64};
@@ -182,6 +182,7 @@ fn open_card() -> Reader<AskCard, Raw> {
             power_limit_watts: number(&files.power_cap)
                 .filter(|uw| *uw > 0)
                 .map(|uw| uw as f32 / 1e6),
+            ..Default::default()
         };
         raw
     })
@@ -512,6 +513,16 @@ impl DrmGpus {
                 notes.push(crate::gpu::silent_note(&c.name, since));
             }
             let raw = c.last;
+            // The engines are known from the processes alone, so only when
+            // every one of them could be read.
+            let engines = match &attribution {
+                Some(a)
+                    if a.complete() && c.fdinfo && c.silent.is_none() && a.util[i].is_some() =>
+                {
+                    engines_by_kind(&a.engines[i])
+                }
+                _ => GpuEngines::default(),
+            };
             let (unattributed_util_pct, unattributed_vram_bytes) = match &attribution {
                 // There is nothing to compare frozen readings with.
                 Some(a) if a.complete() && c.fdinfo && c.silent.is_none() => (
@@ -532,7 +543,10 @@ impl DrmGpus {
                 power_watts: raw.power_watts,
                 unattributed_util_pct,
                 unattributed_vram_bytes,
-                extra: raw.extra,
+                extra: GpuExtra {
+                    engines,
+                    ..raw.extra
+                },
             });
         }
         notes
@@ -546,6 +560,9 @@ struct Attribution {
     util: Vec<Option<Vec<f32>>>,
     /// Per card: each attributed process's VRAM (`None` = not reported).
     vram: Vec<Vec<Option<u64>>>,
+    /// Per card: the load of each engine by its driver's name, added up
+    /// over the processes.
+    engines: Vec<HashMap<String, f32>>,
     /// Processes whose fds could not be inspected.
     denied: usize,
 }
@@ -622,6 +639,7 @@ impl FdScanner {
         let mut out = Attribution {
             util: vec![Some(Vec::new()); ncards],
             vram: vec![Vec::new(); ncards],
+            engines: vec![HashMap::new(); ncards],
             denied: 0,
         };
         let mut seen_clients: HashSet<(usize, u64)> = HashSet::new();
@@ -688,10 +706,14 @@ impl FdScanner {
                     continue;
                 }
                 let read_at = Instant::now();
-                let pct = match self.clients.get(&(card, client)) {
-                    Some(prev) => info.util_since(prev, read_at),
-                    None => None,
+                let each = match self.clients.get(&(card, client)) {
+                    Some(prev) => info.engines_since(prev, read_at),
+                    None => Vec::new(),
                 };
+                let pct = busiest(&each);
+                for (engine, pct) in each {
+                    *out.engines[card].entry(engine).or_default() += pct;
+                }
                 self.clients.insert(
                     (card, client),
                     ClientPrev {
@@ -767,15 +789,18 @@ impl FdInfo {
             .collect()
     }
 
-    /// Busiest engine's utilization since `prev`, in percent.
-    fn util_since(&self, prev: &ClientPrev, now: Instant) -> Option<f32> {
-        let mut best: Option<f64> = None;
-        let mut take = |v: f64| best = Some(best.map_or(v, |b| b.max(v)));
+    /// Each engine's utilization since `prev`, in percent.
+    fn engines_since(&self, prev: &ClientPrev, now: Instant) -> Vec<(String, f32)> {
+        let mut out = Vec::new();
+        let mut take = |e: &str, v: f64| out.push((e.to_owned(), v.clamp(0.0, 100.0) as f32));
         let wall_ns = now.duration_since(prev.at).as_nanos() as f64;
         if wall_ns > 0.0 {
             for (e, ns) in &self.engines {
                 if let Some(p) = prev.engines.get(e) {
-                    take(ns.saturating_sub(*p) as f64 / wall_ns / self.cap(e) * 100.0);
+                    take(
+                        e,
+                        ns.saturating_sub(*p) as f64 / wall_ns / self.cap(e) * 100.0,
+                    );
                 }
             }
         }
@@ -783,12 +808,53 @@ impl FdInfo {
             if let Some((pc, pt)) = prev.cycles.get(&e) {
                 let dt = total.saturating_sub(*pt);
                 if dt > 0 {
-                    take(c.saturating_sub(*pc) as f64 / dt as f64 / self.cap(&e) * 100.0);
+                    take(
+                        &e,
+                        c.saturating_sub(*pc) as f64 / dt as f64 / self.cap(&e) * 100.0,
+                    );
                 }
             }
         }
-        best.map(|b| b.clamp(0.0, 100.0) as f32)
+        out
     }
+
+    /// Busiest engine's utilization since `prev`, in percent.
+    #[cfg(test)]
+    fn util_since(&self, prev: &ClientPrev, now: Instant) -> Option<f32> {
+        busiest(&self.engines_since(prev, now))
+    }
+}
+
+fn busiest(engines: &[(String, f32)]) -> Option<f32> {
+    engines.iter().map(|(_, pct)| *pct).reduce(f32::max)
+}
+
+/// Which kind of engine a driver means by the name it gives one in fdinfo:
+/// amdgpu's (`gfx`, `dec`, `enc_1`), i915's classes (`render`, `video`) or
+/// xe's (`rcs`, `vcs`). Intel's video engine and AMD's newer ones decode
+/// and encode.
+fn engine_kind(name: &str) -> Option<GpuEngine> {
+    Some(match name {
+        "gfx" | "render" | "rcs" => GpuEngine::Render,
+        "compute" | "ccs" => GpuEngine::Compute,
+        "copy" | "bcs" => GpuEngine::Copy,
+        "video" | "vcs" | "vcn" | "jpeg" => GpuEngine::Video,
+        "video-enhance" | "vecs" | "vpe" => GpuEngine::Processing,
+        _ if name.starts_with("dec") => GpuEngine::Decode,
+        _ if name.starts_with("enc") => GpuEngine::Encode,
+        _ => return None,
+    })
+}
+
+/// The engines of a card by kind, from their load by name.
+fn engines_by_kind(by_name: &HashMap<String, f32>) -> GpuEngines {
+    let mut out = GpuEngines::default();
+    for (name, pct) in by_name {
+        if let Some(kind) = engine_kind(name) {
+            out.add(kind, *pct);
+        }
+    }
+    out
 }
 
 /// "123 KiB" -> bytes.
@@ -922,6 +988,27 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
         assert_eq!(parse_hex_u16("0x73bf\n"), Some(0x73bf));
     }
 
+    #[test]
+    fn engines_are_sorted_into_kinds() {
+        let by_name: HashMap<String, f32> = [
+            ("gfx", 30.0),
+            ("enc", 80.0),
+            ("enc_1", 20.0),
+            ("video", 40.0),
+            ("video-enhance", 5.0),
+            ("odd", 99.0),
+        ]
+        .into_iter()
+        .map(|(name, pct)| (name.to_owned(), pct))
+        .collect();
+        let e = engines_by_kind(&by_name);
+        assert_eq!(
+            (e.render, e.encode, e.video),
+            (Some(30.0), Some(80.0), Some(40.0))
+        );
+        assert_eq!((e.processing, e.compute, e.decode), (Some(5.0), None, None));
+    }
+
     /// Fake DRM sysfs with an AMD card, its render node and a connector.
     #[test]
     fn discovers_fake_amd_card() {
@@ -989,6 +1076,8 @@ drm-engine-gfx:\t1000000000 ns\ndrm-engine-compute:\t0 ns\ndrm-engine-dec:\t500 
                 // The card is not clocking its memory, or does not say.
                 mem_mhz: None,
                 power_limit_watts: Some(203.0),
+                // No process uses the card.
+                engines: GpuEngines::default(),
             }
         );
         // No processes and full visibility: everything is unattributed.

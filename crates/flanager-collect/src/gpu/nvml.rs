@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flanager_proto::types::{GpuExtra, GpuStats};
+use flanager_proto::types::{GpuEngine, GpuExtra, GpuStats};
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::error::NvmlError;
@@ -225,6 +225,7 @@ struct DeviceState {
     temp_ok: bool,
     power_ok: bool,
     fan_ok: bool,
+    video_ok: bool,
     limit_ok: bool,
     clocks_ok: bool,
 }
@@ -267,6 +268,7 @@ fn open_device() -> Reader<Call, Answer> {
         temp_ok: true,
         power_ok: true,
         fan_ok: true,
+        video_ok: true,
         limit_ok: true,
         clocks_ok: true,
     };
@@ -372,6 +374,22 @@ fn read_full(dev: &nvml_wrapper::Device<'_>, state: &mut DeviceState) -> Answer 
         let mhz = |r: Result<u32, NvmlError>| r.ok().filter(|v| *v > 0).map(|v| v as f32);
         extra.core_mhz = mhz(clocks.0);
         extra.mem_mhz = mhz(clocks.1);
+    }
+    // NVML counts 3D and compute as one, and the video engines apart.
+    if let Some(pct) = stats.util_pct {
+        extra.engines.add(GpuEngine::Render, pct);
+    }
+    if state.video_ok {
+        let video = (dev.decoder_utilization(), dev.encoder_utilization());
+        if let (Err(a), Err(b)) = &video {
+            state.video_ok = !(is_permanent(a) && is_permanent(b));
+        }
+        if let Ok(v) = video.0 {
+            extra.engines.add(GpuEngine::Decode, v.utilization as f32);
+        }
+        if let Ok(v) = video.1 {
+            extra.engines.add(GpuEngine::Encode, v.utilization as f32);
+        }
     }
     (out.raw.procs, out.raw.compute) = read_device_procs(dev, state);
     out

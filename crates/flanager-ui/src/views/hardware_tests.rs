@@ -410,6 +410,11 @@ fn fan_clocks_and_power_limit_fill_slots_that_are_always_there() {
         core_mhz: Some(2100.),
         mem_mhz: Some(7000.),
         power_limit_watts: Some(450.),
+        engines: flanager_proto::GpuEngines {
+            render: Some(14.),
+            encode: Some(83.),
+            ..Default::default()
+        },
     };
     // One card: an older agent's leaves the slots empty, not out.
     let mut d = detail();
@@ -417,16 +422,48 @@ fn fan_clocks_and_power_limit_fill_slots_that_are_always_there() {
     let old = texts(&d, 1040.);
     d.gpus[0].extra = extra;
     let new = texts(&d, 1040.);
-    for label in ["FAN", "CORE CLOCK", "MEMORY CLOCK", "POWER LIMIT", "eth2"] {
+    let labels = [
+        "FAN",
+        "3D",
+        "COMPUTE",
+        "COPY",
+        "DECODE",
+        "ENCODE",
+        "CORE CLOCK",
+        "MEMORY CLOCK",
+        "POWER LIMIT",
+        "eth2",
+    ];
+    for label in labels {
         assert_eq!(find(&old, label), find(&new, label), "{label}");
     }
     find(&old, "300 W");
-    for value in ["37%", "2100 MHz", "7000 MHz", "450 W", "300 / 450 W"] {
+    for value in [
+        "37%",
+        "14%",
+        "83%",
+        "2100 MHz",
+        "7000 MHz",
+        "450 W",
+        "300 / 450 W",
+    ] {
         find(&new, value);
     }
     // Without the share of its top speed, a fan shows its revolutions.
     d.gpus[0].extra.fan_pct = None;
     find(&texts(&d, 1040.), "1180 rpm");
+    // A card with one engine for all video says so in the same places.
+    d.gpus[0].extra.engines = flanager_proto::GpuEngines {
+        video: Some(61.),
+        ..Default::default()
+    };
+    let one = texts(&d, 1040.);
+    // Both start at the left of the slot; their middles differ by length.
+    for (video, apart) in [("VIDEO", "DECODE"), ("VIDEO PROC", "ENCODE")] {
+        let (a, b) = (find(&one, video), find(&new, apart));
+        assert!(a.y == b.y && (a.x - b.x).abs() < 20., "{video}");
+    }
+    find(&one, "61%");
 
     // Several cards: the clocks have a column each where there is room.
     d.gpus = cards(3);
@@ -438,6 +475,9 @@ fn fan_clocks_and_power_limit_fill_slots_that_are_always_there() {
         find(&all, "300 / 450 W");
         assert_eq!(all.iter().any(|(k, _)| k == "CORE"), clocks, "{width}");
         assert_eq!(all.iter().any(|(k, _)| k == "2100 MHz"), clocks, "{width}");
+        // So have the engines.
+        assert_eq!(all.iter().any(|(k, _)| k == "ENC"), clocks, "{width}");
+        assert_eq!(all.iter().any(|(k, _)| k == "83%"), clocks, "{width}");
         // Every card is still on its line.
         for i in 0..3 {
             find(&all, &format!("Card {i}"));

@@ -328,6 +328,84 @@ pub struct GpuExtra {
     pub mem_mhz: Option<f32>,
     /// The power the card may draw, as currently set.
     pub power_limit_watts: Option<f32>,
+    pub engines: GpuEngines,
+}
+
+/// A part of a graphics card that works on its own: one may be full while
+/// the others idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuEngine {
+    Render,
+    Compute,
+    Copy,
+    Decode,
+    Encode,
+    Video,
+    Processing,
+}
+
+/// Load of a card's engines in percent, for those its driver tells apart.
+/// [`GpuStats::util_pct`] is the busiest of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuEngines {
+    /// 3D. NVIDIA's driver under Linux counts compute here as well.
+    pub render: Option<f32>,
+    pub compute: Option<f32>,
+    /// Moving data, as for a second screen or a capture.
+    pub copy: Option<f32>,
+    pub decode: Option<f32>,
+    pub encode: Option<f32>,
+    /// Decoding and encoding together, where one engine does both.
+    pub video: Option<f32>,
+    /// Scaling and converting video.
+    pub processing: Option<f32>,
+}
+
+impl GpuEngines {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn get(&self, engine: GpuEngine) -> Option<f32> {
+        match engine {
+            GpuEngine::Render => self.render,
+            GpuEngine::Compute => self.compute,
+            GpuEngine::Copy => self.copy,
+            GpuEngine::Decode => self.decode,
+            GpuEngine::Encode => self.encode,
+            GpuEngine::Video => self.video,
+            GpuEngine::Processing => self.processing,
+        }
+    }
+
+    /// Record `pct` for `engine`. Of several readings for one engine, as
+    /// from two that a driver lists apart, the highest stays.
+    pub fn add(&mut self, engine: GpuEngine, pct: f32) {
+        let slot = match engine {
+            GpuEngine::Render => &mut self.render,
+            GpuEngine::Compute => &mut self.compute,
+            GpuEngine::Copy => &mut self.copy,
+            GpuEngine::Decode => &mut self.decode,
+            GpuEngine::Encode => &mut self.encode,
+            GpuEngine::Video => &mut self.video,
+            GpuEngine::Processing => &mut self.processing,
+        };
+        let pct = pct.clamp(0.0, 100.0);
+        *slot = Some(slot.map_or(pct, |old| old.max(pct)));
+    }
+
+    fn sane(self) -> Self {
+        let within = |v: Option<f32>| v.filter(|v| (0.0..=100.0).contains(v));
+        Self {
+            render: within(self.render),
+            compute: within(self.compute),
+            copy: within(self.copy),
+            decode: within(self.decode),
+            encode: within(self.encode),
+            video: within(self.video),
+            processing: within(self.processing),
+        }
+    }
 }
 
 impl GpuExtra {
@@ -344,6 +422,7 @@ impl GpuExtra {
             core_mhz: within(self.core_mhz, 100_000.0),
             mem_mhz: within(self.mem_mhz, 100_000.0),
             power_limit_watts: within(self.power_limit_watts, 10_000.0),
+            engines: self.engines.sane(),
         }
     }
 }

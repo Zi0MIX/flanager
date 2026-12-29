@@ -868,6 +868,42 @@ pub fn fan_text(g: &flanager_proto::GpuStats) -> String {
     }
 }
 
+/// Whether the card has one engine for decoding and encoding, and so no
+/// figure for each.
+fn one_video_engine(g: &flanager_proto::GpuStats) -> bool {
+    let e = &g.extra.engines;
+    e.video.is_some() && e.decode.is_none() && e.encode.is_none()
+}
+
+/// The load of each of a card's engines, which work apart from each other:
+/// encoding can be at its limit while 3D idles. Every engine has its place
+/// whether or not the driver tells its load.
+pub fn engine_cells(g: &flanager_proto::GpuStats) -> [(&'static str, String, Color32); 5] {
+    let t = tokens();
+    let e = &g.extra.engines;
+    let cell = |name, pct: Option<f32>| {
+        let color = if pct.is_some_and(|p| p >= 0.5) {
+            t.text
+        } else {
+            t.faint
+        };
+        (name, ufmt::opt(pct, ufmt::pct), color)
+    };
+    let video = if one_video_engine(g) {
+        [cell("VIDEO", e.video), cell("VIDEO PROC", e.processing)]
+    } else {
+        [cell("DECODE", e.decode), cell("ENCODE", e.encode)]
+    };
+    let [a, b] = video;
+    [
+        cell("3D", e.render),
+        cell("COMPUTE", e.compute),
+        cell("COPY", e.copy),
+        a,
+        b,
+    ]
+}
+
 pub fn clock_text(mhz: Option<f32>) -> String {
     ufmt::opt(mhz, |m| format!("{m:.0} MHz"))
 }
@@ -944,6 +980,7 @@ fn gpu_block(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
                 ("FAN", fan_text(g), t.text),
             ],
         );
+        stats(ui, &engine_cells(g));
         stats(
             ui,
             &[
@@ -1017,12 +1054,18 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
     block_title_marked(ui, &format!("GPU ×{}", d.gpus.len()), &totals, false, mark);
     let temps: Vec<Option<f32>> = d.gpus.iter().map(|g| g.temp_c).collect();
     let heat = gpu_heat(&temps);
-    // The clocks go first where there is no room for everything.
+    // The clocks go first where there is no room for everything, then the
+    // engines.
     let room = ui.available_width();
+    let one_video = d.gpus.iter().any(one_video_engine);
     let cols: Vec<_> = [
         mcol("#", 24.0, false),
         mcol("MODEL", 0.0, false),
         mcol("UTIL", 56.0, true),
+        mcol("3D", 48.0, true),
+        mcol("COMP", 48.0, true),
+        mcol(if one_video { "VIDEO" } else { "DEC" }, 48.0, true),
+        mcol(if one_video { "VPROC" } else { "ENC" }, 48.0, true),
         mcol("VRAM", if room < 700.0 { 170.0 } else { 204.0 }, true),
         mcol("TEMP", 60.0, true),
         mcol("FAN", 52.0, true),
@@ -1031,7 +1074,10 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
         mcol("POWER", 104.0, true),
     ]
     .into_iter()
-    .filter(|c| room >= 900.0 || !matches!(c.title, "CORE" | "MEM"))
+    .filter(|c| room >= 1040.0 || !matches!(c.title, "CORE" | "MEM"))
+    .filter(|c| {
+        room >= 860.0 || !matches!(c.title, "3D" | "COMP" | "DEC" | "ENC" | "VIDEO" | "VPROC")
+    })
     .collect();
     let out = matrix(ui, &cols, d.gpus.len(), 1, 20.0, |p, i, k, cell| {
         let g = &d.gpus[i];
@@ -1065,6 +1111,23 @@ fn gpu_matrix(ui: &mut Ui, d: &HostDetail, mark: Option<&Mark>) {
                 );
             }
             "UTIL" => cell_text(p, cell, true, &gpu_load_text(g, asleep), t.text),
+            "3D" | "COMP" | "DEC" | "ENC" | "VIDEO" | "VPROC" => {
+                let e = &g.extra.engines;
+                let pct = match cols[k].title {
+                    "3D" => e.render,
+                    "COMP" => e.compute,
+                    "DEC" => e.decode,
+                    "ENC" => e.encode,
+                    "VIDEO" => e.video,
+                    _ => e.processing,
+                };
+                let color = if pct.is_some_and(|p| p >= 0.5) {
+                    t.text2
+                } else {
+                    t.faint
+                };
+                cell_text(p, cell, true, &ufmt::opt(pct, ufmt::pct), color);
+            }
             "VRAM" => {
                 let vram = pairs(g);
                 let pct = vram.map_or(0.0, |(u, tot)| u as f32 / tot as f32 * 100.0);

@@ -259,6 +259,22 @@ pub fn run(config: Option<PathBuf>, args: ProbeArgs) -> Result<(), Failure> {
                                 x.power_limit_watts.map(|w| format!("{w:.0} W")).unwrap_or("-".into()),
                             );
                         }
+                        let e = x.engines;
+                        if !e.is_empty() {
+                            let engines: Vec<String> = [
+                                ("3d", e.render),
+                                ("compute", e.compute),
+                                ("copy", e.copy),
+                                ("decode", e.decode),
+                                ("encode", e.encode),
+                                ("video", e.video),
+                                ("processing", e.processing),
+                            ]
+                            .into_iter()
+                            .filter_map(|(name, pct)| Some(format!("{name} {}", fmt::pct(pct?))))
+                            .collect();
+                            say!("    engines: {}", engines.join(" "));
+                        }
                     }
                     let mut procs = d.processes.clone();
                     procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));

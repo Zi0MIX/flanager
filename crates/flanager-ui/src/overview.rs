@@ -1064,6 +1064,7 @@ fn vitals(ui: &mut Ui, inp: &Input<'_>, action: &mut Option<OverviewAction>) {
                     ("CLOCK", views::clock_text(g.extra.core_mhz), t.text),
                 ],
             );
+            stats(ui, &views::engine_cells(g));
             gauges(ui, 2, &[views::vram_gauge(g), views::power_gauge(g)]);
         } else {
             block_title(ui, "GPU", &format!("{} cards", d.gpus.len()), false);

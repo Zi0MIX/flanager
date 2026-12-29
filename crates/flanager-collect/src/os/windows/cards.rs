@@ -25,7 +25,7 @@ use super::sleep::{Access, Device, Rest};
 use crate::device::{ANSWER_WAIT, DeviceThread, HOLD, Reader, Request};
 use crate::gpu::nvml::{Awake, DeviceInfo};
 use crate::gpu::worker::NvmlMonitor;
-use flanager_proto::types::GpuExtra;
+use flanager_proto::types::{GpuEngines, GpuExtra};
 
 /// Several cards may have to be waited for within one [`ANSWER_WAIT`].
 const SENSOR_WAIT: Duration = Duration::from_millis(ANSWER_WAIT.as_millis() as u64 / 4);
@@ -62,6 +62,8 @@ pub struct Card {
     pub power_watts: Option<f32>,
     /// Fan, clocks and power limit, read with the sensors.
     pub extra: GpuExtra,
+    /// Load of each kind of engine, as Windows counts it.
+    pub engines: GpuEngines,
     pub access: Access,
     /// Since when the readings are the last ones before the card went silent.
     pub frozen: Option<Instant>,
@@ -86,6 +88,7 @@ impl Card {
         self.temp_c = None;
         self.power_watts = None;
         self.extra = GpuExtra::default();
+        self.engines = GpuEngines::default();
     }
 
     fn is(&self, other: &Card) -> bool {
@@ -228,6 +231,7 @@ impl Cards {
                     pci: s.pci,
                     integrated: a.is_integrated(),
                     util_pct: pdh.device_util.get(&a.luid).copied(),
+                    engines: pdh.device_engines.get(&a.luid).copied().unwrap_or_default(),
                     vram_used,
                     vram_total,
                     temp_c,
