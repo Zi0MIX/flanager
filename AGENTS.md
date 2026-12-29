@@ -40,8 +40,9 @@ Other key files:
 - `.github/workflows/release.yml` — authoritative CI checks and release build
   steps.
 - `packaging/` — WiX sources for the MSIs, nfpm configuration for deb and rpm,
-  and `smoke.sh`/`smoke.ps1`, which CI uses to install, probe and remove the
-  agent. They follow INSTALL.md sections 3 and 4; change both together.
+  the notices of third-party code (`licenses/`), and `smoke.sh`/`smoke.ps1`,
+  which CI uses to install, probe and remove the agent. They follow INSTALL.md
+  sections 3 and 4; change both together.
 - `examples/` — shipped config and systemd templates (validated by unit tests).
 
 ## Build, lint, and test
@@ -67,6 +68,14 @@ Linux release builds target glibc 2.28 with `cargo-zigbuild`:
 ```sh
 cargo zigbuild --release --locked -p flanager-cli --target x86_64-unknown-linux-gnu.2.28
 cargo zigbuild --release --locked -p flanager-cli --no-default-features --target x86_64-unknown-linux-gnu.2.28
+```
+
+After changing dependencies, write the notices of third-party code again (needs
+cargo-about 0.9.3). CI fails when they are out of date, or when a dependency has
+a license that `packaging/licenses/about.toml` does not accept:
+
+```sh
+sh packaging/licenses/generate.sh
 ```
 
 Constraints:
@@ -98,7 +107,9 @@ only tested; a manual run of the workflow also builds the packages.
   release tag, otherwise the last release with the patch number raised. Edit it
   only to raise the minor or major version, always as plain `x.y.z`.
 - **Signing key**: the Actions secret `FLANAGER_RELEASE_KEY`, read only by the
-  `sign` job. That job has no write access to the repository; `publish` has, but
+  `sign` job. Keep it in the environment `release`, limited to the branch
+  `main`, and not in the repository's secrets, which workflows on every branch
+  can read. That job has no write access to the repository; `publish` has, but
   never sees the key. Keep third-party actions pinned by commit, and do not use
   the secret anywhere else.
 - **Trust**: whoever holds the key, controls the GitHub account or can push to
@@ -197,5 +208,6 @@ only tested; a manual run of the workflow also builds the packages.
   `*.pem`).
 - Use RFC 5737 (`192.0.2.x`, `198.51.100.x`) and CGNAT (`100.64.0.x`) addresses
   in tests and examples.
-- Keep the three docs separated by purpose: `README.md` (orientation),
-  `INSTALL.md` (install/ops playbook), `AGENTS.md` (development reference).
+- Keep the docs separated by purpose: `README.md` (orientation), `INSTALL.md`
+  (install/ops playbook), `AGENTS.md` (development reference), `SECURITY.md`
+  (reporting vulnerabilities).

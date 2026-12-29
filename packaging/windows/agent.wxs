@@ -22,7 +22,9 @@
     </Property>
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLDIR" Name="flanager" />
+      <Directory Id="INSTALLDIR" Name="flanager">
+        <Directory Id="LICENSEDIR" Name="licenses" />
+      </Directory>
     </StandardDirectory>
 
     <Feature Id="Main">
@@ -33,6 +35,13 @@
       </Component>
       <Component Directory="INSTALLDIR" Id="AgentMarker">
         <File Name="flanager-agent.package" Source="$(var.Marker)" KeyPath="yes" />
+      </Component>
+      <!-- The other package has its own copies, under its own names. -->
+      <Component Directory="LICENSEDIR" Id="AgentLicense">
+        <File Name="flanager-agent-LICENSE.txt" Source="$(var.Root)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Directory="LICENSEDIR" Id="AgentNotices">
+        <File Name="flanager-agent-THIRD-PARTY-LICENSES.txt" Source="$(var.Root)\packaging\licenses\THIRD-PARTY-LICENSES.txt" KeyPath="yes" />
       </Component>
       <!-- Shared with the desktop package: same GUID, reference counted. -->
       <Component Directory="INSTALLDIR" Id="InstallDirRecord" Guid="6091B16F-4BA9-44CB-B902-C5C0DA511428">

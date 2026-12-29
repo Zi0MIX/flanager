@@ -78,7 +78,7 @@ Rules:
 - Delete temporary staged copies of private keys after deploying them.
 - For rotation, prefer a fresh `--out` directory. With `--force`, keygen keeps
   `*.crt.previous` until the key is replaced; run only one keygen at a time.
-  There is no per-certificate revocation—a compromised key requires a new CA
+  There is no per-certificate revocation, a compromised key requires a new CA
   and fresh leaves across the fleet.
 
 ## 3. Install a Linux agent
@@ -122,19 +122,19 @@ app. From a user-writable directory, `agent install` copies it to
 
 Optional settings in `/etc/flanager/agent.toml` (they take effect with `sudo
 flanager-agent restart`, see section 7):
-- `listen = "127.0.0.1:9420"` — accept connections only from this computer, see
+- `listen = "127.0.0.1:9420"` - accept connections only from this computer, see
   "Agents for this computer only" in section 5.
-- `docker_endpoint = "/var/run/docker.sock"` — opt-in Docker metrics. Adds the
+- `docker_endpoint = "/var/run/docker.sock"` - opt-in Docker metrics. Adds the
   root-equivalent `docker` group to the systemd unit. Set `""` and restart to
   disable and remove the group grant.
-- `discoverable = false` — do not answer viewers that look for this host by its
+- `discoverable = false` - do not answer viewers that look for this host by its
   ID. They then need an address they remember, a DNS name equal to the ID, or
   `endpoints`. Remove the setting before going back to 0.2.2 or older, which
   reject it.
-- `full_process_visibility = true` — grants `CAP_DAC_READ_SEARCH` (allows
+- `full_process_visibility = true` - grants `CAP_DAC_READ_SEARCH` (allows
   reading any file) so other users' per-process disk I/O and GPU usage appear.
-- `allow_actions = true` — grants `CAP_KILL` for remote process termination.
-- `allow_updates = true` — lets viewers install newer signed releases (section
+- `allow_actions = true` - grants `CAP_KILL` for remote process termination.
+- `allow_updates = true` - lets viewers install newer signed releases (section
   7). Needs the deb or rpm package.
 
 The installer creates a `flanager` system user, restricts `node.key` to
@@ -222,7 +222,7 @@ binary belongs in a stable directory, with a launcher you create yourself.
    while the app is running.
 
 Special cases:
-- **Multi-user desktops**: repeat steps 1–3 with a separate `--client`
+- **Multi-user desktops**: repeat steps 1-3 with a separate `--client`
   certificate for each user account.
 - **WSL2 or VM guests**: run `flanager-agent agent --config agent.toml` (or
   systemd if enabled). Tag the guest entry `tags = ["wsl"]`, `["vm"]`, or
