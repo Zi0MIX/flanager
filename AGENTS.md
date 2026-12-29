@@ -107,7 +107,9 @@ only tested; a manual run of the workflow also builds the packages.
   release tag, otherwise the last release with the patch number raised. Edit it
   only to raise the minor or major version, always as plain `x.y.z`.
 - **Signing key**: the Actions secret `FLANAGER_RELEASE_KEY`, read only by the
-  `sign` job. That job has no write access to the repository; `publish` has, but
+  `sign` job. Keep it in the environment `release`, limited to the branch
+  `main`, and not in the repository's secrets, which workflows on every branch
+  can read. That job has no write access to the repository; `publish` has, but
   never sees the key. Keep third-party actions pinned by commit, and do not use
   the secret anywhere else.
 - **Trust**: whoever holds the key, controls the GitHub account or can push to
@@ -206,5 +208,6 @@ only tested; a manual run of the workflow also builds the packages.
   `*.pem`).
 - Use RFC 5737 (`192.0.2.x`, `198.51.100.x`) and CGNAT (`100.64.0.x`) addresses
   in tests and examples.
-- Keep the three docs separated by purpose: `README.md` (orientation),
-  `INSTALL.md` (install/ops playbook), `AGENTS.md` (development reference).
+- Keep the docs separated by purpose: `README.md` (orientation), `INSTALL.md`
+  (install/ops playbook), `AGENTS.md` (development reference), `SECURITY.md`
+  (reporting vulnerabilities).

@@ -238,8 +238,11 @@ jobs:
           path: dist/*
 
   # The only job that sees the signing key. It cannot change the repository.
+  # The key belongs in the environment `release`, limited to the branch `main`:
+  # a secret of the repository is open to workflows on every branch.
   sign:
     needs: [version, minimum-rust, lint, test, notices, windows, linux]
+    environment: release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
