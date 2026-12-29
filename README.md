@@ -75,17 +75,22 @@ Configuration templates live in [`examples/`](examples/):
 
 ## Using the desktop app
 
-- **Hosts & Fleet**: the sidebar shows CPU, RAM, GPU, and GPU memory for every
-  host; widen it for network, disk, and uptime. GPU load adds up over a host's
-  cards, so two saturated cards read 200%. Press `F1` to open the sortable
-  Fleet table. Guest agents tagged `wsl`, `vm`, or `docker` nest under their
-  parent when listed in `linked_guests` (or automatically under the local host
-  when their first endpoint is loopback).
-- **Attention bar**: counts live, stale, and offline hosts and flags RAM >= 90%
-  (97% critical), GPU memory >= 90% for 30 s, or stopped data streams.
+- **Hosts & Fleet**: the sidebar shows CPU, RAM, GPU, and CPU temperature for
+  every host, over the totals of the fleet. Point at a host for its GPU memory,
+  network, disk, and uptime. GPU load adds up over a host's cards, so two
+  saturated cards read 200%. Press `F1` to open the sortable Fleet table. Guest
+  agents tagged `wsl`, `vm`, or `docker` nest under their parent when listed in
+  `linked_guests` (or automatically under the local host when their first
+  endpoint is loopback).
+- **What needs attention** is marked on the part it is about: RAM >= 90% (97%
+  critical) or GPU memory >= 90% for 30 s, mounts >= 90% full (97% critical), and
+  stopped data streams. CPU or GPU load >= 90% for 30 s is noted, but not
+  counted as a problem. Beside the number of live hosts, the sidebar counts the
+  hosts with a problem; click the count to list them.
 - **Overview**: plots CPU, RAM, GPU, GPU memory, network, and disk on one time
-  axis (1 min, 5 min, or full history) beside top processes, fullest mounts, and
-  per-core CPU.
+  axis (1 min, 5 min, or full history) beside the readings of the CPU with its
+  cores, the GPUs, and the fullest mounts. Below are the top processes, the
+  containers, and all alerts of the host.
 - **Processes**: hold `Ctrl` or click **Freeze** to pause table updates while
   sorting, filtering, or inspecting. Right-click or select a row for **Find
   blockers** (read-only) or **Terminate** / **Force kill** (requires
@@ -102,7 +107,8 @@ Configuration templates live in [`examples/`](examples/):
 - **Updates**: the top bar shows when a newer release can be installed. The
   dialog updates this computer and the agents, one agent at a time.
 - **Shortcuts**: `/` search, `Space` pause selected host, `Up`/`Down` switch
-  hosts, `Esc` close details, `F1` fleet table, `?` shortcut help.
+  hosts after a click on the list, `Esc` close details, `F1` fleet table. The `?`
+  button lists them.
 - **Adaptive redraw**: redraws only when data arrives or you interact (capped
   by `max_fps`, default 60). Under sustained local CPU load (>= 90% for 3 s),
   background updates slow to 1 s until load drops below 80% for 5 s.
@@ -120,6 +126,10 @@ Configuration templates live in [`examples/`](examples/):
   reports it as a percentage of a limit it does not name.
 - System-tray minimization is not implemented.
 
+## Security
+
+Please report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
+
 ## Building and development
 
 Requires Rust 1.90 or newer:
@@ -134,4 +144,6 @@ Linux releases with `cargo-zigbuild`, and architecture invariants.
 
 ## License
 
-AGPL-3.0-only. See [LICENSE](LICENSE).
+AGPL-3.0-only. See [LICENSE](LICENSE). The programs contain third-party code and
+fonts under their own licenses, see
+[THIRD-PARTY-LICENSES.txt](packaging/licenses/THIRD-PARTY-LICENSES.txt).
